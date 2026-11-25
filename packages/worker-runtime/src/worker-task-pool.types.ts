@@ -143,6 +143,7 @@ export type Task<Input, Output> = Omit<PromiseWithResolvers<Output>, "resolve"> 
     retire: boolean;
     closing?: RetainedOperation<void>;
     complete?: () => void;
+    onCloseError?: (error: unknown) => void;
   };
   inputBytes: number;
   computePermit?: WorkerComputePermit;
@@ -165,6 +166,7 @@ export type Slot<Input, Output> = {
   releaseResources?: () => Promise<void>;
   task?: Task<Input, Output>;
   idleTimer?: NodeJS.Timeout;
+  idleSince?: number;
   retiring?: RetainedOperation<void>;
   /** The retirement owner has joined this exact slot's native termination barrier. */
   retired?: true;

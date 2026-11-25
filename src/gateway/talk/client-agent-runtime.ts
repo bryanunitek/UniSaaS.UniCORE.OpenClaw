@@ -121,10 +121,7 @@ export function createTalkClientAgentRuntime(params: {
         const config = runParams.config ?? params.config;
         params.assertCurrent?.();
         assertSourceCurrent();
-        const retained = await params.runAuthority?.retainRun(
-          runParams.runId,
-          runParams.spawnedBy ?? undefined,
-        );
+        const retained = await params.runAuthority?.retainRun(runParams.runId);
         try {
           runParams.abortSignal?.throwIfAborted();
           const execution = await loadTalkAgentExecution();
@@ -168,14 +165,13 @@ export function createTalkClientAgentRuntime(params: {
             return await execution.runEmbeddedAgent({
               ...runParams,
               preparedRunAdmission,
-              // Speech is mirrored separately. Keep generated input in current-turn custody,
-              // but never display it or replay it as a later user request.
+              // Speech is mirrored separately. Hide generated input from the transcript UI,
+              // but retain it in model history after dispatch to preserve the session prefix.
               userTurnTranscriptRecorder: createUserTurnTranscriptRecorder({
                 sessionLifecyclePatch: { lastInteractionAt: Date.now() },
                 input: {
                   text: runParams.prompt,
                   display: false,
-                  excludeFromContext: true,
                   idempotencyKey: buildRunUserTurnIdempotencyKey(runParams.runId),
                 },
                 target: {

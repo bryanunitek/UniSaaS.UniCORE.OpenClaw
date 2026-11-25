@@ -1,4 +1,4 @@
-// Commits detached background results into an existing conversation generation.
+// Commits detached background results into an existing conversation.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { makeZeroUsageSnapshot } from "../agents/usage.js";
 import { resolveSessionWorkStartError } from "../config/sessions/lifecycle.js";
@@ -22,6 +22,7 @@ import {
   OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER,
   type SUBAGENT_COMPLETION_RESULT_KIND,
 } from "../shared/transcript-only-openclaw-assistant.js";
+import { isSessionControllerWorkActive } from "./session-controller.lifecycle-observation.js";
 import { captureSessionTarget, runSessionMutation } from "./session-controller.lifecycle.js";
 
 type BackgroundSessionResultCommit = { ok: true } | { ok: false; reason: string };
@@ -34,17 +35,18 @@ export type BackgroundSessionResultProvenance =
 /** Appends a background result without waiting for the target conversation's active turn. */
 export async function commitBackgroundResultToSession(params: {
   agentId: string;
+  /** The result follows the key to the conversation's current transcript. */
   sessionKey: string;
-  /**
-   * Ends delivery when the conversation was reset or recreated. The result follows message
-   * edits and branch switches to the current transcript; undefined follows the key alone.
-   */
-  expectedLifecycleRevision?: string;
   text: string;
   prepareDisplayContent?: () => Promise<readonly Record<string, unknown>[] | undefined>;
   onMessageCommitted?: SessionTranscriptTurnPersistOptions["onMessageCommitted"];
   idempotencyKey: string;
   provenance?: BackgroundSessionResultProvenance;
+  /**
+   * The producing turn ran in this conversation, so its own reply already holds the text in
+   * model context. The row is then for display only and is never placed into model context.
+   */
+  displayOnly?: true;
   config: OpenClawConfig;
   signal?: AbortSignal;
   /** Revalidate the producer after preparation and inside the transcript commit. */
@@ -60,7 +62,6 @@ export async function commitBackgroundResultToSession(params: {
   const storePath = resolveSessionStorePathCore(params.config.session?.store, {
     agentId: params.agentId,
   });
-  const expectedLifecycleRevision = normalizeOptionalString(params.expectedLifecycleRevision);
 
   params.assertCurrent?.();
   return await runSessionMutation({
@@ -92,12 +93,8 @@ export async function commitBackgroundResultToSession(params: {
             throw read.error;
           }
           const current = read.value;
-          if (
-            !current?.sessionId ||
-            (expectedLifecycleRevision !== undefined &&
-              normalizeOptionalString(current.lifecycleRevision) !== expectedLifecycleRevision)
-          ) {
-            return { ok: false, reason: `session rebound for sessionKey: ${sessionKey}` };
+          if (!current?.sessionId) {
+            return { ok: false, reason: `session deleted for sessionKey: ${sessionKey}` };
           }
           const sessionId = current.sessionId;
           const unavailable = resolveSessionWorkStartError(sessionKey, current, {
@@ -115,10 +112,12 @@ export async function commitBackgroundResultToSession(params: {
           };
           // A retry owns the original committed payload, including its managed-media IDs.
           // Restaging media would conflict with the transcript's exact replay contract.
-          const prior = await findTranscriptEvent(scope, {
-            kind: "idempotency",
-            key: idempotencyKey,
-          });
+          const prior = await findTranscriptEvent(
+            scope,
+            { kind: "idempotency", key: idempotencyKey },
+            undefined,
+            "background-result",
+          );
           const priorMessage = prior && readTranscriptEventMessage(prior.event);
           const priorId = prior && readTranscriptEventId(prior.event);
           if (prior && (!priorMessage || !priorId)) {
@@ -138,10 +137,16 @@ export async function commitBackgroundResultToSession(params: {
             stopReason: "stop",
             timestamp: Date.now(),
             idempotencyKey,
+            ...(params.displayOnly
+              ? { excludeFromContext: true }
+              : isSessionControllerWorkActive(storePath, [sessionKey, sessionId], params.agentId)
+                ? { excludeFromContext: true, openclawModelPlacement: "pending" as const }
+                : {}),
             ...(params.provenance ? { openclawAutomation: params.provenance } : {}),
           } satisfies SessionTranscriptAssistantMessage & {
             idempotencyKey: string;
             openclawAutomation?: BackgroundSessionResultProvenance;
+            openclawModelPlacement?: "pending";
           };
           owner.assertCurrent();
           params.assertCurrent?.();

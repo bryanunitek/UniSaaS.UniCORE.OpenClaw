@@ -45,7 +45,7 @@ export type ConfirmedVisibleMessageParams = {
   deliveryId: string;
   payloadIndex: number;
   signal?: AbortSignal;
-  expectedGeneration?: { sessionKey?: string; lifecycleRevision?: string };
+  expectedGeneration?: { sessionKey?: string };
   /** Background producer recorded on the history row, when there is one. */
   provenance?: BackgroundSessionResultProvenance;
   assertCurrent?: () => void;
@@ -75,7 +75,8 @@ export async function commitConfirmedVisibleMessage(
   const storePath = resolveSessionStorePathCore(params.config.session?.store, { agentId });
   const toStoreKey = (requestKey: string) =>
     toAgentStoreSessionKey({ agentId, requestKey, mainKey: params.config.session?.mainKey });
-  const producerKey = params.producer?.key ? toStoreKey(params.producer.key) : undefined;
+  const producingSession = params.producer?.transcriptProducerKey ?? params.producer?.key;
+  const producerKey = producingSession ? toStoreKey(producingSession) : undefined;
   // A producer replying into its own conversation already wrote this turn.
   if (params.route && producerKey === toStoreKey(params.route.sessionKey)) {
     return skipped();
@@ -128,18 +129,11 @@ export async function commitConfirmedVisibleMessage(
   if (!entry) {
     return { ok: false, reason: "destination conversation is unavailable" };
   }
-  // A caller-pinned generation applies only to the conversation it was pinned for.
-  const expected = params.expectedGeneration;
-  const generation =
-    expected && (!expected.sessionKey || toStoreKey(expected.sessionKey) === destinationKey)
-      ? expected
-      : entry;
   // The destination is another conversation, so the producer's write claim must not apply.
   return await runWithoutOwnedSessionTranscriptWrites(() =>
     commitBackgroundPayloadsToSession({
       agentId,
       sessionKey: destinationKey,
-      expectedLifecycleRevision: generation.lifecycleRevision,
       payloads: [params.payload],
       idempotencyKey: `outbound-delivery:${params.deliveryId}:${params.payloadIndex}`,
       provenance: params.provenance,

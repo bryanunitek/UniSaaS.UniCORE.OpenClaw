@@ -1,7 +1,8 @@
 import path from "node:path";
 import { toUSVString } from "node:util";
-import { isRecord, isStringArray } from "@openclaw/normalization-core/record-coerce";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import type { PreservedOrphanTaskDelivery } from "../state/openclaw-state-db-task-delivery-recovery-preservation.js";
 import type { BackupEngine } from "./database-engine/types.js";
 import { markPrivateDirectoryCreationRefused } from "./private-directory-creation.js";
 import type { SqlitePrivateSnapshotFamily } from "./sqlite-readonly-location.types.js";
@@ -9,7 +10,10 @@ import type {
   SqliteReadOnlyOperationCommand,
   SqliteReadOnlyOperationResult,
 } from "./sqlite-readonly-operation-types.js";
+import { SqliteSnapshotCapacityError } from "./sqlite-snapshot-capacity-error.js";
 import { readDatabaseFileIdentity, type DatabaseFileIdentity } from "./sqlite-worker-identity.js";
+
+export type SqliteSnapshotReclamation = { removed: number; bytes: number; skipped: number };
 
 // Keep the one-shot execFile output limit when inspections use IPC.
 export const SQLITE_READONLY_WORKER_MAX_BUFFER = 1024 * 1024;
@@ -18,6 +22,7 @@ export type SqliteReadOnlyWorkerMode =
   | "sync"
   | "backup-engine"
   | "backup-engine-preserving"
+  | "state-sqlite-populated"
   | "private-fork"
   | "content-version"
   | "file-generation"
@@ -27,12 +32,13 @@ export type SqliteReadOnlyWorkerMode =
   | "staged-async"
   | "metadata"
   | "consolidated"
-  | "reclaim"
+  | "task-delivery-recovery"
   | "auth-profile-rows"
   | "operation"
   | "staging-create"
   | "staging-create-legacy"
   | "staging-reconcile"
+  | "staging-sweep"
   | "staging-retire";
 export function isSqliteSnapshotStagingMode(mode: unknown): boolean {
   return (
@@ -45,10 +51,12 @@ export function isSqliteSnapshotStagingMode(mode: unknown): boolean {
 
 export type SqliteReadOnlyWorkerResult =
   | { ok: true; engine: BackupEngine }
+  | { ok: true; hasExistingData: boolean }
+  | { ok: true; reclamation: SqliteSnapshotReclamation }
   | { ok: true; location: string }
   | { ok: true; contentVersion: string }
   | { ok: true; generation: string }
-  | { ok: true; warnings: string[] }
+  | { ok: true; taskDeliveryRecovery: PreservedOrphanTaskDelivery }
   | { ok: false; message: string; errcode?: number };
 
 export class SqliteReadOnlyInspectionContentionError extends Error {}
@@ -58,24 +66,38 @@ export class SqliteReadOnlyInspectionContentionError extends Error {}
 export const SQLITE_INSPECTION_CONTENTION_PREFIX = "Retryable SQLite inspection contention: ";
 export const SQLITE_SNAPSHOT_ALLOCATION_REFUSED_PREFIX =
   "SQLite snapshot directory creation refused: ";
+export const SQLITE_SNAPSHOT_CAPACITY_PREFIX = "SQLite snapshot capacity unavailable: ";
 
 export type SqliteAuthProfileRows = { store: unknown; state: unknown; cacheable: boolean };
 export type SqliteAuthProfileReadOptions = {
   mode: "auth-profile-rows";
   source: "canonical" | "snapshot";
   expectedIdentity: string;
+  expectedBirthtime?: string;
   artifactPreserving?: true;
+  immutable?: true;
   env: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   stagingRoot?: never;
 };
-export type SqliteReadOnlyOperationOptions = Omit<SqliteAuthProfileReadOptions, "mode"> & {
+export type SqliteReadOnlyOperationOptions = Omit<
+  SqliteAuthProfileReadOptions,
+  "mode" | "immutable"
+> & {
   mode: "operation";
   command: SqliteReadOnlyOperationCommand;
 };
 export type SqliteReadOnlyWorkerOptions =
   | SqliteAuthProfileReadOptions
   | SqliteReadOnlyOperationOptions
+  | {
+      mode: "task-delivery-recovery";
+      recoveryDirectory: string;
+      sourcePath: string;
+      signal?: AbortSignal;
+      stagingRoot?: never;
+      expectedSourceIdentity?: never;
+    }
   | {
       mode: "private-fork";
       family: SqlitePrivateSnapshotFamily;
@@ -91,7 +113,13 @@ export type SqliteReadOnlyWorkerOptions =
   | {
       mode: Exclude<
         SqliteReadOnlyWorkerMode,
-        "auth-profile-rows" | "operation" | "private-fork" | "staged-sync" | "staged-async"
+        | "auth-profile-rows"
+        | "operation"
+        | "private-fork"
+        | "staged-sync"
+        | "staged-async"
+        | "task-delivery-recovery"
+        | "staging-sweep"
       >;
       stagingRoot?: string;
       signal?: AbortSignal;
@@ -102,6 +130,9 @@ export function sqliteReadOnlyWorkerRequestArgs(
   options: SqliteReadOnlyWorkerOptions,
 ): string[] {
   const args = [options.mode, path.resolve(pathname)];
+  if (options.mode === "task-delivery-recovery") {
+    return [...args, path.resolve(options.recoveryDirectory), path.resolve(options.sourcePath)];
+  }
   const stagingRoot = options.stagingRoot && path.resolve(options.stagingRoot);
   if (options.mode === "private-fork") {
     return [...args, stagingRoot ?? "", JSON.stringify(options.family)];
@@ -133,9 +164,11 @@ export type SqliteReadOnlyWorkerOutput =
   | { kind: "launch-failed"; error: Error };
 export type SqliteReadOnlyWorkerValue =
   | BackupEngine
+  | boolean
+  | SqliteSnapshotReclamation
   | string
-  | string[]
   | SqliteAuthProfileRows
+  | PreservedOrphanTaskDelivery
   | SqliteReadOnlyOperationResult;
 export const SQLITE_READONLY_STDERR_TAIL_CHARS = 4_000;
 
@@ -170,13 +203,30 @@ export function isSqliteReadOnlyWorkerResult(value: unknown): value is SqliteRea
         (value.engine.engine === "postgres" &&
           typeof value.engine.storeId === "string" &&
           typeof value.engine.namespace === "string"))) ||
+    (value.ok === true &&
+      "reclamation" in value &&
+      isRecord(value.reclamation) &&
+      [value.reclamation.removed, value.reclamation.bytes, value.reclamation.skipped].every(
+        (count) => typeof count === "number" && Number.isFinite(count) && count >= 0,
+      )) ||
+    (value.ok === true &&
+      "hasExistingData" in value &&
+      typeof value.hasExistingData === "boolean") ||
     (value.ok === true && "location" in value && typeof value.location === "string") ||
     (value.ok === true &&
       "contentVersion" in value &&
       typeof value.contentVersion === "string" &&
       /^(?:[a-f0-9]{64})?$/.test(value.contentVersion)) ||
     (value.ok === true && "generation" in value && typeof value.generation === "string") ||
-    (value.ok === true && "warnings" in value && isStringArray(value.warnings))
+    (value.ok === true &&
+      "taskDeliveryRecovery" in value &&
+      isRecord(value.taskDeliveryRecovery) &&
+      Object.keys(value.taskDeliveryRecovery).length === 2 &&
+      typeof value.taskDeliveryRecovery.count === "number" &&
+      Number.isSafeInteger(value.taskDeliveryRecovery.count) &&
+      value.taskDeliveryRecovery.count > 0 &&
+      typeof value.taskDeliveryRecovery.payloadSha256 === "string" &&
+      /^[a-f0-9]{64}$/u.test(value.taskDeliveryRecovery.payloadSha256))
   );
 }
 
@@ -214,8 +264,20 @@ function parseSqliteReadOnlyWorkerResult(
 
 export function readSqliteReadOnlyWorkerValue(
   params: SqliteReadOnlyWorkerOutput,
+  mode: "staging-sweep",
+): SqliteSnapshotReclamation;
+export function readSqliteReadOnlyWorkerValue(
+  params: SqliteReadOnlyWorkerOutput,
+  mode: "state-sqlite-populated",
+): boolean;
+export function readSqliteReadOnlyWorkerValue(
+  params: SqliteReadOnlyWorkerOutput,
   mode: "backup-engine" | "backup-engine-preserving",
 ): BackupEngine;
+export function readSqliteReadOnlyWorkerValue(
+  params: SqliteReadOnlyWorkerOutput,
+  mode: "task-delivery-recovery",
+): PreservedOrphanTaskDelivery;
 export function readSqliteReadOnlyWorkerValue(
   params: SqliteReadOnlyWorkerOutput,
   mode:
@@ -230,10 +292,6 @@ export function readSqliteReadOnlyWorkerValue(
     | "file-generation"
     | "update-generation",
 ): string;
-export function readSqliteReadOnlyWorkerValue(
-  params: SqliteReadOnlyWorkerOutput,
-  mode: "reclaim",
-): string[];
 export function readSqliteReadOnlyWorkerValue(
   params: SqliteReadOnlyWorkerOutput,
   mode: SqliteReadOnlyWorkerMode,
@@ -255,12 +313,19 @@ export function readSqliteReadOnlyWorkerValue(
     throw error;
   }
   if (params.status !== 0 || params.failure || !result.ok) {
-    const contention = !result.ok && result.message.startsWith(SQLITE_INSPECTION_CONTENTION_PREFIX);
-    const message = !result.ok
-      ? contention
-        ? result.message.slice(SQLITE_INSPECTION_CONTENTION_PREFIX.length)
+    const capacity =
+      !result.ok &&
+      (params.status === 0 || params.status === 1) &&
+      result.message.startsWith(SQLITE_SNAPSHOT_CAPACITY_PREFIX);
+    const failureMessage = !result.ok
+      ? capacity
+        ? result.message.slice(SQLITE_SNAPSHOT_CAPACITY_PREFIX.length)
         : result.message
       : (params.failure ?? `exited with code ${params.status}`);
+    const contention = !result.ok && failureMessage.startsWith(SQLITE_INSPECTION_CONTENTION_PREFIX);
+    const message = contention
+      ? failureMessage.slice(SQLITE_INSPECTION_CONTENTION_PREFIX.length)
+      : failureMessage;
     const allocationRefused =
       params.failure === undefined &&
       !result.ok &&
@@ -274,10 +339,15 @@ export function readSqliteReadOnlyWorkerValue(
     if (
       !result.ok &&
       result.errcode !== undefined &&
-      (mode === "backup-engine" || mode === "backup-engine-preserving") &&
+      (mode === "backup-engine" ||
+        mode === "backup-engine-preserving" ||
+        mode === "state-sqlite-populated") &&
       (params.status === 0 || params.status === 1)
     ) {
       Object.assign(error, { errcode: result.errcode });
+    }
+    if (capacity) {
+      throw new SqliteSnapshotCapacityError(error.message, { cause: params.cause });
     }
     if (contention) {
       const failure = new SqliteReadOnlyInspectionContentionError(error.message);
@@ -298,8 +368,14 @@ export function readSqliteReadOnlyWorkerValue(
   ) {
     return result.location;
   }
+  if (mode === "staging-sweep" && "reclamation" in result) {
+    return result.reclamation;
+  }
   if ((mode === "backup-engine" || mode === "backup-engine-preserving") && "engine" in result) {
     return result.engine;
+  }
+  if (mode === "state-sqlite-populated" && "hasExistingData" in result) {
+    return result.hasExistingData;
   }
   if (mode === "content-version" && "contentVersion" in result) {
     return result.contentVersion;
@@ -307,8 +383,8 @@ export function readSqliteReadOnlyWorkerValue(
   if ((mode === "file-generation" || mode === "update-generation") && "generation" in result) {
     return result.generation;
   }
-  if (mode === "reclaim" && "warnings" in result) {
-    return result.warnings;
+  if (mode === "task-delivery-recovery" && "taskDeliveryRecovery" in result) {
+    return result.taskDeliveryRecovery;
   }
   throw createSqliteReadOnlyWorkerError(
     "returned a result for a different operation",

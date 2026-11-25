@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { stableStringify } from "@openclaw/normalization-core/stable-stringify";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { theme } from "../../../packages/terminal-core/src/theme.js";
 import { createConfigIO } from "../../config/io.js";
 import { resolveGatewayPort } from "../../config/paths.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
@@ -23,6 +24,7 @@ import { withGatewayServiceOperationLock } from "../../daemon/service-operation-
 import {
   canPreserveGatewayServiceDefinitionOverrides,
   hasGatewayServiceDefinitionOverrides,
+  resolveManagedGatewayServiceCommand,
   type GatewayServiceCommandConfig,
   type GatewayServiceState,
   type GatewayServiceUnitInspection,
@@ -50,6 +52,7 @@ import {
 } from "../../infra/update-system-package-ownership.js";
 import { hasCommandProcessCleanupError } from "../../process/exec-result.js";
 import { withCommandProcessScope } from "../../process/exec-spawn.js";
+import { defaultRuntime } from "../../runtime.js";
 import { formatCliCommand } from "../command-format.js";
 import { resolveNodeRunner } from "./shared.js";
 import type {
@@ -179,7 +182,7 @@ export async function serviceInspectionWarningMessage(
     state?.installed || state?.command?.sourcePath
       ? "A service definition is present and was left unchanged."
       : "",
-    `Stop the Gateway through its owner (\`${formatCliCommand("openclaw gateway stop")}\` for the managed service), then run \`${formatCliCommand("openclaw update repair")}\`.`,
+    `Stop the Gateway through its owner (\`${formatCliCommand("openclaw gateway stop --force")}\` for the managed service), then run \`${formatCliCommand("openclaw update repair")}\`.`,
   ]
     .filter(Boolean)
     .join(" ");
@@ -429,6 +432,41 @@ export async function tryRealpathOrResolve(value: string): Promise<string> {
   return await fs.realpath(path.resolve(value)).catch(() => path.resolve(value));
 }
 
+/** Explain how the update targets a managed service that runs elsewhere or on another runtime. */
+export function logManagedServicePackageUpdatePlan(plan: ManagedServicePackageUpdatePlan): void {
+  const { rootRedirect, nodeRunner } = plan;
+  if (rootRedirect) {
+    defaultRuntime.log(
+      theme.muted(`Targeting managed gateway service package root: ${rootRedirect.root}`),
+    );
+    defaultRuntime.log(
+      theme.warn(
+        `Shell OpenClaw root differs from the managed gateway service root: ${rootRedirect.previousRoot}`,
+      ),
+    );
+    if (nodeRunner) {
+      defaultRuntime.log(theme.muted(`Managed gateway service runtime: ${nodeRunner}`));
+    }
+  } else if (plan.serviceRoot) {
+    defaultRuntime.log(
+      theme.muted(
+        `Updating this installation and rebinding the managed Gateway from ${plan.serviceRoot} after ownership and runtime verification.`,
+      ),
+    );
+  } else if (nodeRunner) {
+    defaultRuntime.log(
+      theme.warn(
+        `Current runtime (${resolveNodeRunner()}) differs from the managed gateway service runtime (${nodeRunner}).`,
+      ),
+    );
+    defaultRuntime.log(
+      theme.muted(
+        "Using the managed service runtime for this update so the gateway can start after the upgrade.",
+      ),
+    );
+  }
+}
+
 export async function resolveManagedServicePackageUpdatePlan(params: {
   root: string;
   pkgOwnership?: SystemPackageOwnershipInspection;
@@ -450,7 +488,7 @@ export async function resolveManagedServicePackageUpdatePlan(params: {
   const command = inspected?.command ?? null;
   const layout = await summarizeGatewayServiceLayout(command);
   plan.serviceUnitTarget = layout?.entrypoint ?? "no service entrypoint found";
-  if (!layout?.packageRootReal) {
+  if (!inspected || !layout?.packageRootReal) {
     return plan;
   }
   const serviceRoot = layout?.packageRoot;
@@ -462,8 +500,15 @@ export async function resolveManagedServicePackageUpdatePlan(params: {
   const executable = command?.programArguments[0];
   const serviceBun = executable && isBunRuntime(executable);
   const serviceNode = serviceBun
-    ? await resolvePinnedDaemonRuntimePath(executable, "bun", inspected?.env ?? process.env)
+    ? await resolvePinnedDaemonRuntimePath(executable, "bun", inspected.env)
     : resolveManagedServiceNodeRunner(command);
+  plan.service = {
+    running: inspected.running,
+    serviceUpdateVerdict: inspected.verdict,
+    serviceEnv: inspected.env,
+    serviceDefinitionEnv: resolveManagedGatewayServiceCommand(command)?.environment ?? {},
+    serviceNodeRunner: serviceNode,
+  };
   if (
     serviceNode &&
     (differentRoot ||
@@ -481,7 +526,7 @@ export async function resolveManagedServicePackageUpdatePlan(params: {
       params.rebind !== false &&
       process.platform !== "win32" &&
       canPreserveGatewayServiceDefinitionOverrides(command) &&
-      inspected?.verdict.refreshDefinition === true
+      inspected.verdict.refreshDefinition
     ) {
       plan.serviceRoot = serviceRoot;
     } else {

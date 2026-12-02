@@ -18,6 +18,7 @@ import ai.openclaw.app.chat.ChatComposerOwner
 import ai.openclaw.app.chat.ChatController
 import ai.openclaw.app.chat.ChatDiffStat
 import ai.openclaw.app.chat.ChatFastMode
+import ai.openclaw.app.chat.ChatHistoryPaging
 import ai.openclaw.app.chat.ChatMessage
 import ai.openclaw.app.chat.ChatMessageContent
 import ai.openclaw.app.chat.ChatMessageCost
@@ -134,6 +135,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -198,6 +200,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.autoSaver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.AbsoluteAlignment
@@ -237,6 +240,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -339,7 +343,7 @@ private data class ChatBrowserPresentation(
 
 private fun sessionEditorDraft(
   owner: ChatComposerOwner,
-  expectedInput: String,
+  expectedInput: ChatDraftTextGuard,
   editorText: String?,
   editorAttachments: List<SessionEditorAttachment>,
 ): ChatDraft =
@@ -347,7 +351,7 @@ private fun sessionEditorDraft(
     text = editorText.orEmpty(),
     placement = ChatDraftPlacement.Replace,
     owner = owner,
-    expectedExistingText = expectedInput,
+    expectedInput = expectedInput,
     acceptsEmptyText = true,
     attachments = editorAttachments.toPendingAttachments(),
   )
@@ -389,9 +393,11 @@ internal fun ChatScreen(
   val sourcePreviewConfig by viewModel.gatewaySourcePreviewConfig.collectAsState()
   val transcriptAnchor by viewModel.chatTranscriptAnchor.collectAsState()
   val historyLoading by viewModel.chatHistoryLoading.collectAsState()
+  val historyPaging by viewModel.chatHistoryPaging.collectAsState()
   val sessionCreating by viewModel.chatSessionCreating.collectAsState()
   val errorText by viewModel.chatError.collectAsState()
   val talkStatusText by viewModel.talkModeStatusText.collectAsState()
+  val talkMicrophoneMuted by viewModel.talkMicrophoneMuted.collectAsState()
   val pendingRunCount by viewModel.pendingRunCount.collectAsState()
   val selectedActiveRun by viewModel.chatSelectedActiveRunPresentation.collectAsState()
   val healthOk by viewModel.chatHealthOk.collectAsState()
@@ -412,7 +418,7 @@ internal fun ChatScreen(
   val gatewayAgents by viewModel.gatewayAgents.collectAsState()
   val thinkingLevel by viewModel.chatThinkingLevel.collectAsState()
   val thinkingLevelSelection by viewModel.chatThinkingLevelSelection.collectAsState()
-  val streamingAssistantText by viewModel.chatStreamingAssistantText.collectAsState()
+  val streamingAssistant by viewModel.chatStreamingAssistant.collectAsState()
   val pendingToolCalls by viewModel.chatToolActivities.collectAsState()
   val questions by viewModel.chatQuestions.collectAsState()
   val progressCard by viewModel.chatProgressCard.collectAsState()
@@ -814,7 +820,7 @@ internal fun ChatScreen(
         mainSessionKey = mainSessionKey,
       ) ?: return@LaunchedEffect
     val merged =
-      mergeChatDraft(draft = claimed, currentInput = input, currentOwner = composerOwner) ?: return@LaunchedEffect
+      mergeChatDraft(draft = claimed, currentInput = inputDrafts[composerOwner], currentOwner = composerOwner) ?: return@LaunchedEffect
     inputDrafts[composerOwner] = merged
     // Rewind/fork replace the composer wholesale; an attachment staged during the
     // in-flight round-trip is accepted collateral rather than a draft revision field.
@@ -959,7 +965,15 @@ internal fun ChatScreen(
       )
     }
     if (talkActive) {
-      ChatNotice(title = nativeString("Talk"), body = talkStatusText)
+      ChatNotice(
+        title = if (talkMicrophoneMuted) nativeString("Talk · Microphone muted") else nativeString("Talk"),
+        body = talkStatusText,
+      ) {
+        TalkMicrophoneButton(
+          muted = talkMicrophoneMuted,
+          onClick = { viewModel.setTalkMicrophoneMuted(!talkMicrophoneMuted) },
+        )
+      }
     }
     ChatSwarmProgress(groups = swarmGroups)
   }
@@ -972,7 +986,7 @@ internal fun ChatScreen(
       loading = historyLoading || sessionCreating,
       sending = sendInFlight,
       activeRun = pendingRunCount > 0,
-      streaming = streamingAssistantText != null,
+      streaming = streamingAssistant != null,
       settingsMutationPending = sessionSettingsPending,
     )
   ChatMessageList(
@@ -998,13 +1012,18 @@ internal fun ChatScreen(
       },
     transcriptAnchor = transcriptAnchor,
     historyLoading = historyLoading,
+    historyPaging = historyPaging,
+    onLoadHistoryPage = { older ->
+      if (viewModel.isCurrentChatSelection(composerOwner, selectionGeneration)) viewModel.loadChatHistoryPage(older)
+    },
+    localSendAdmission = pendingSendAdmissionIds.lastOrNull(),
     activeRunCount = selectedActiveRun.count,
     activeRunId = selectedActiveRun.runId,
     activeRunClockKey = selectedActiveRun.clockKey,
     activeRunOutputTokens = selectedActiveRun.outputTokens,
     pendingToolCalls = pendingToolCalls,
     questions = questionsForSession(questions, sessionKey, mainSessionKey, activeAgentId),
-    streamingAssistantText = streamingAssistantText,
+    streamingAssistant = streamingAssistant,
     healthOk = healthOk,
     gatewayOffline = gatewayOffline,
     outboxItems = currentSessionOutboxItems,
@@ -1025,7 +1044,7 @@ internal fun ChatScreen(
         outboxPresentationRestored &&
         currentSessionOutboxItems.none { it.status != ChatOutboxStatus.Failed },
     onRewindMessage = { entryId ->
-      val expectedInput = inputDrafts[composerOwner].orEmpty()
+      val expectedInput = inputDrafts.captureForRestore(composerOwner)
       scope.launch {
         val result = viewModel.rewindChatAtEntry(entryId) ?: return@launch
         viewModel.setChatDraft(sessionEditorDraft(composerOwner, expectedInput, result.editorText, result.editorAttachments))
@@ -1035,7 +1054,7 @@ internal fun ChatScreen(
       scope.launch {
         val result = viewModel.forkChatAtEntry(entryId) ?: return@launch
         val newOwner = composerOwner.copy(sessionKey = result.sessionKey)
-        val expectedInput = inputDrafts[newOwner].orEmpty()
+        val expectedInput = inputDrafts.captureForRestore(newOwner)
         viewModel.switchChatSession(result.sessionKey, composerOwner.agentId)
         viewModel.setChatDraft(sessionEditorDraft(newOwner, expectedInput, result.editorText, result.editorAttachments))
       }
@@ -1738,13 +1757,16 @@ private fun ChatMessageList(
   onReact: ((String, String, Boolean) -> Unit)?,
   transcriptAnchor: ChatTranscriptAnchorState?,
   historyLoading: Boolean,
+  historyPaging: ChatHistoryPaging,
+  onLoadHistoryPage: (Boolean) -> Unit,
+  localSendAdmission: String?,
   activeRunCount: Int,
   activeRunId: String?,
   activeRunClockKey: String?,
   activeRunOutputTokens: Long?,
   pendingToolCalls: List<ChatPendingToolCall>,
   questions: List<ChatQuestionPrompt>,
-  streamingAssistantText: String?,
+  streamingAssistant: ChatController.StreamingAssistant?,
   healthOk: Boolean,
   gatewayOffline: Boolean,
   outboxItems: List<ChatOutboxItem>,
@@ -1776,6 +1798,7 @@ private fun ChatMessageList(
   header: @Composable ((() -> Unit)?, Boolean, Boolean) -> Unit,
   composer: @Composable ((() -> Unit)?, Boolean, Boolean) -> Unit,
 ) {
+  val streamingAssistantText = streamingAssistant?.text
   val history = remember(messages, sessionKey, mainSessionKey) { prepareChatHistory(messages, sessionKey, mainSessionKey) }
   val indicatorVisible = activeRunCount > 0
   val workingRunTracker = remember(sessionKey) { ChatWorkingRunTracker(sessionKey) }
@@ -1802,7 +1825,10 @@ private fun ChatMessageList(
     )
   val toolBridge = remember(sessionKey) { LiveToolActivityBridge() }
   val presentedTools = remember(toolBridge, history.toolScope, pendingToolCalls) { toolBridge.update(history.toolScope, pendingToolCalls) }
-  var expandedWorkKeys by remember(sessionKey) { mutableStateOf(emptySet<String>()) }
+  var expandedWorkKeys by rememberSaveable(
+    fullMessageOwner,
+    stateSaver = listSaver<Set<String>, String>(save = { it.toList() }, restore = { it.toSet() }),
+  ) { mutableStateOf(emptySet()) }
   val timeline =
     remember(history, turnRecap, expandedWorkKeys, activeRunCount, activeRunId, presentedTools, questions, streamingAssistantText, outboxItems, recoveryOutboxItems) {
       history
@@ -1819,9 +1845,11 @@ private fun ChatMessageList(
     }
   val readerScroll =
     rememberChatReaderScrollController(
-      sessionKey = sessionKey,
+      sessionKey = listOf(fullMessageOwner.gatewayStableId, fullMessageOwner.agentId, sessionKey).joinToString("|"),
       timeline = timeline,
       historyLoading = historyLoading,
+      localSendAdmission = localSendAdmission,
+      itemIndexOffset = if (historyPaging.hasNewer) 1 else 0,
     )
   DisposableEffect(sessionKey, turnRecapResolver) {
     onDispose { turnRecapResolver.abandonActiveWatch(sessionKey) }
@@ -1859,6 +1887,10 @@ private fun ChatMessageList(
           catalogRevision = gatewayCatalogRevision,
           prepareRead = prepareFullMessageRead,
         ) { visibleContent, disclosure ->
+          val codeReaderFor =
+            key(fullMessageOwner, selectionGeneration, sessionKey) {
+              rememberChatCodeReaderForRow(messages, streamingAssistant, fullMessageOwner, activeRunCount, visibleContent)
+            }
           ChatBrowserLayout(browser = browser, modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
             LazyColumn(
               modifier = Modifier.fillMaxSize().nestedScroll(readerScroll.nestedScrollConnection).onGloballyPositioned(readerScroll.navigation.anchors::viewportPlaced),
@@ -1867,12 +1899,21 @@ private fun ChatMessageList(
               verticalArrangement = Arrangement.spacedBy(12.dp),
               contentPadding = PaddingValues(top = 6.dp, bottom = 3.dp),
             ) {
+              if (historyPaging.hasNewer) {
+                item(key = "history-newer") {
+                  HistoryPageControl(historyPaging, older = false, enabled = !gatewayOffline) {
+                    readerScroll.navigation.pause()
+                    onLoadHistoryPage(false)
+                  }
+                }
+              }
               itemsIndexed(items = timeline.items, key = { _, item -> chatTimelineItemKey(item) }) { _, item ->
                 ChatReaderItem(chatTimelineItemKey(item)) {
                   when (item) {
                     is ChatTimelineItem.Message -> {
                       key(fullMessageOwner, selectionGeneration) {
                         ChatBubble(
+                          codeReaders = codeReaderFor(item),
                           messageId = item.message.id,
                           entryId = item.message.entryId,
                           role = item.message.role,
@@ -1972,6 +2013,7 @@ private fun ChatMessageList(
 
                     is ChatTimelineItem.StreamingAssistant -> {
                       ChatBubble(
+                        codeReaders = codeReaderFor(item),
                         messageId = null,
                         entryId = null,
                         role = "assistant",
@@ -2005,9 +2047,16 @@ private fun ChatMessageList(
                   }
                 }
               }
+              item(key = "history-older") {
+                // Hiding a confirmed boundary during a refresh shifts the oldest visible row.
+                ChatHistoryOlderBoundary(historyPaging, enabled = !gatewayOffline, showBoundary = timeline.items.isNotEmpty()) {
+                  readerScroll.navigation.pause()
+                  onLoadHistoryPage(true)
+                }
+              }
             }
 
-            if (timeline.items.isEmpty()) {
+            if (timeline.items.isEmpty() && !historyPaging.hasOlder && !historyPaging.hasNewer) {
               if (showChatLoadingPlaceholder(historyLoading = historyLoading, healthOk = healthOk, gatewayOffline = gatewayOffline)) {
                 ClawLoadingState(title = nativeString("Loading thread"), modifier = Modifier.align(Alignment.Center))
               } else {
@@ -2024,6 +2073,41 @@ private fun ChatMessageList(
       }
     },
   )
+}
+
+@Composable
+internal fun ChatHistoryOlderBoundary(
+  paging: ChatHistoryPaging,
+  enabled: Boolean,
+  showBoundary: Boolean,
+  onLoad: () -> Unit,
+) {
+  if (paging.hasOlder) {
+    HistoryPageControl(paging, older = true, enabled = enabled, onClick = onLoad)
+  } else if (showBoundary && paging.olderComplete) {
+    Text(nativeString("Beginning of conversation"), style = ClawTheme.type.caption, color = ClawTheme.colors.textMuted)
+  }
+}
+
+@Composable
+private fun HistoryPageControl(
+  paging: ChatHistoryPaging,
+  older: Boolean,
+  enabled: Boolean,
+  onClick: () -> Unit,
+) {
+  Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+    if (paging.failed) Text(nativeString("Could not load messages. Try again."), style = ClawTheme.type.caption, color = ClawTheme.colors.warning)
+    TextButton(onClick = onClick, enabled = enabled && !paging.loading) {
+      Text(
+        when {
+          paging.loading -> nativeString("Loading messages…")
+          older -> nativeString("Load older messages")
+          else -> nativeString("Load newer messages")
+        },
+      )
+    }
+  }
 }
 
 internal data class ChatWorkingRun(
@@ -2198,6 +2282,7 @@ internal fun ChatBubble(
   resolveInlineWidgetResource: suspend (String, ChatWidgetResource?) -> ChatWidgetResource?,
   loadImageArtifact: suspend (String) -> GatewayLoadedImage?,
   loadMediaArtifact: suspend (String, GatewayMediaKind, Boolean) -> GatewayLoadedMedia?,
+  codeReaders: ChatCodeReaderRow? = null,
   sourcePreviews: List<ChatSourcePreview> = emptyList(),
   sourcePreviewConfig: GatewaySourcePreviewConfig? = null,
   loadSourceFavicon: suspend (GatewaySourcePreviewConfig, String) -> GatewayLoadedImage? = { _, _ -> null },
@@ -2310,10 +2395,11 @@ internal fun ChatBubble(
     val groups = remember(orderedContent) { chatMessageContentGroups(orderedContent) }
     var imageOffset = 0
     var transcriptShown = false
+    val firstTextGroup = if (codeReaders == null) -1 else groups.indexOfFirst { parts -> parts.any { it.type == "text" } }
     caption?.let {
       Text(it, modifier = Modifier.padding(horizontal = CHAT_MESSAGE_TEXT_INSET_DP.dp), style = ClawTheme.type.caption, color = ClawTheme.colors.textMuted)
     }
-    groups.forEach { parts ->
+    groups.forEachIndexed { groupIndex, parts ->
       if (parts.first().isDetachedChatAttachment()) {
         val groupImageOffset = imageOffset
         imageOffset += parts.count { it.type == "image" }
@@ -2337,15 +2423,18 @@ internal fun ChatBubble(
               onExpandedChange = { userMessageExpanded = it },
             )
           }
-          parts.forEach { part ->
+          val firstTextIndex = if (groupIndex == firstTextGroup) parts.indexOfFirst { it.type == "text" } else -1
+          parts.forEachIndexed { partIndex, part ->
             when {
               part.type == "text" && !collapsibleUserText -> {
-                ChatMarkdown(
-                  text = part.text.orEmpty(),
-                  textColor = ClawTheme.colors.text,
-                  isStreaming = live,
-                  bodyStyle = ClawTheme.type.body.copy(fontWeight = FontWeight.Normal),
-                )
+                CompositionLocalProvider(LocalChatCodeReaderHandoff provides codeReaders.takeIf { partIndex == firstTextIndex }) {
+                  ChatMarkdown(
+                    text = part.text.orEmpty(),
+                    textColor = ClawTheme.colors.text,
+                    isStreaming = live,
+                    bodyStyle = ClawTheme.type.body.copy(fontWeight = FontWeight.Normal),
+                  )
+                }
               }
 
               part.type == "text" -> {}
@@ -2960,6 +3049,7 @@ private fun DiffStatChip(
 private fun ChatNotice(
   title: String,
   body: String,
+  trailingContent: (@Composable () -> Unit)? = null,
 ) {
   Surface(
     modifier = Modifier.fillMaxWidth(),
@@ -2978,6 +3068,7 @@ private fun ChatNotice(
         Text(text = title, style = ClawTheme.type.section, color = ClawTheme.colors.text)
         Text(text = body, style = ClawTheme.type.caption, color = ClawTheme.colors.textMuted)
       }
+      trailingContent?.invoke()
     }
   }
 }
@@ -3369,6 +3460,7 @@ private fun ChatComposer(
               BasicTextField(
                 value = textFieldValue,
                 enabled = inputEnabled,
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                 // A pending IME callback must not edit the draft behind Details.
                 onValueChange = { if (inputEnabled) updateTextFieldValue(it) },
                 textStyle = draftStyle.copy(color = ClawTheme.colors.text),
@@ -3418,16 +3510,15 @@ private fun ChatComposer(
         )
         BoxWithConstraints(Modifier.fillMaxWidth()) {
           val toolbarInset = if (maxWidth >= 360.dp) 4.dp else 0.dp
-          val iconWidth = if (onOpenDetails != null) 36.dp else ClawTheme.spacing.touchTarget
           val showEffort = thinkingSupported || fastModeEnabled || fastMode
           val primaryAction = resolveChatComposerPrimaryAction(talkActive, pendingRunCount > 0, hasContent)
           Row(Modifier.fillMaxWidth().padding(horizontal = toolbarInset), verticalAlignment = Alignment.CenterVertically) {
             if (onOpenDetails != null) {
-              IconButton(onClick = onOpenDetails, modifier = Modifier.size(width = 36.dp, height = ClawTheme.spacing.touchTarget)) {
+              IconButton(onClick = onOpenDetails, modifier = Modifier.size(ClawTheme.spacing.touchTarget)) {
                 Icon(Icons.Default.MoreVert, contentDescription = nativeString("Details"))
               }
             }
-            IconButton(onClick = onOpenAttachments, enabled = inputEnabled, modifier = Modifier.size(width = iconWidth, height = ClawTheme.spacing.touchTarget)) {
+            IconButton(onClick = onOpenAttachments, enabled = inputEnabled, modifier = Modifier.size(ClawTheme.spacing.touchTarget)) {
               Icon(Icons.Default.Add, contentDescription = nativeString("Add attachment"), tint = ClawTheme.colors.textMuted, modifier = Modifier.size(24.dp))
             }
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
@@ -3455,7 +3546,6 @@ private fun ChatComposer(
               } else {
                 Box {
                   ChatComposerMicButton(
-                    modifier = Modifier.width(iconWidth),
                     dictationState = dictationState,
                     dictationEnabled = ownerReady && dictationEnabled,
                     voiceNoteEnabled = ownerReady && recordVoiceNoteEnabled,
@@ -3964,6 +4054,7 @@ private fun BranchSwitcherSheet(
         Surface(
           onClick = { if (!branch.active) onSelect(branch.leafEntryId) },
           enabled = selectionEnabled && !branch.active,
+          modifier = Modifier.semantics { selected = branch.active },
           color = if (branch.active) ClawTheme.colors.surfacePressed else Color.Transparent,
           contentColor = ClawTheme.colors.text,
         ) {

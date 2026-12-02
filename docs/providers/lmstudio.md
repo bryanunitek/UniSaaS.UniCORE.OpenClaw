@@ -119,8 +119,10 @@ Interactive setup can additionally prompt for a preferred load context length an
 the discovered models it saves to config, capped by each model's advertised maximum. The synthesized
 output budget is sized from that final load context, rather than the context that happened to be
 loaded during discovery: a 16K preference gets an 8K output budget, and a 64K preference gets 32K.
-Leaving the preference blank keeps the discovered context and output budget. Existing saved
-configurations are not automatically rewritten.
+Leaving the preference blank keeps the discovered context. Setup preserves existing per-model
+output limits; otherwise, a configured provider `maxTokens` default takes precedence over the
+synthesized budget and is capped to the final context. Without either override, setup keeps the
+context-sized output default. Existing saved configurations are not automatically rewritten.
 
 ## Configuration
 
@@ -210,6 +212,8 @@ With preload enabled, embedding requests also check that their model is loaded a
 instance prepared for the configured context length. This avoids truncating input through a smaller
 loaded instance and lets memory embeddings recover after model eviction even when LM Studio JIT
 loading is disabled. Embedding model and cache identity keep the configured model key.
+If a native preload fails and the subsequent embedding request also fails, the error includes
+the context length OpenClaw attempted alongside the inference error.
 
 ### Disabling preload
 
@@ -270,6 +274,15 @@ When LM Studio rejects a prompt because it exceeds the loaded context, OpenClaw 
 If a single message is too large, shorten it or load the model with a larger context; compacting
 earlier history cannot shrink that message. Server-side truncation without an overflow error
 does not trigger this recovery.
+
+### Embedding context and long notes
+
+After LM Studio successfully prepares an embedding model, OpenClaw uses the prepared
+context to split long text documents before embedding them. To refresh an existing
+index, run `openclaw memory index --force`, then search for a phrase near the end
+of a long note. Choose a configured `contextTokens` budget that also fits your
+queries and any custom input prefix: LM Studio can truncate oversized input and
+still return a vector.
 
 ### Model discovery failures
 

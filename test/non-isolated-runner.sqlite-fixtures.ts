@@ -33,11 +33,7 @@ import { captureOpenClawStateReadSource } from ${JSON.stringify(import.meta.reso
 import { closeOpenClawStateDatabaseAsync } from ${JSON.stringify(import.meta.resolve("../src/state/openclaw-state-db-cache.ts"))};
 async function useReadPool() {
   const transport = captureOpenClawStateReadSource().createTransport({ type: "backup.runs" });
-  const authority = {
-    signal: new AbortController().signal,
-    assertCurrent() {},
-    acquire<T>(operation: () => T): T { return operation(); },
-  };
+  const authority = { signal: new AbortController().signal, assertCurrent() {} };
   try {
     expect(await transport.startRead({
       context: {
@@ -90,12 +86,13 @@ it("retains a real shared-state owner after host admission is refused", async ()
   });
   const retained = { database, drains: 0 };
   Reflect.set(globalThis, drainKey, retained);
-  registerOpenClawStateDatabaseAsyncResource({ async close() {
+  const unregister = registerOpenClawStateDatabaseAsyncResource({ async close() {
     expect(Reflect.get(globalThis, drainKey)).toBe(retained);
     expect(database.db.isOpen).toBe(false);
     expect(retained.drains).toBe(0);
     await Promise.resolve();
     retained.drains++;
+    unregister();
   } });
 });
 afterAll(() => {

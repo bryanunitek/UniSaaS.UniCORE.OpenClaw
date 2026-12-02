@@ -1,9 +1,18 @@
-import { Value } from "typebox/value";
+import { setImmediate as yieldToScheduler } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { awaitGateBeforeSettlement, createDeferred } from "../../../test/helpers/promise.js";
+import { readConfigFileSnapshot } from "../../config/config.js";
+import { createConfigFileSnapshot } from "../../config/io.snapshot-shared.js";
 import {
   clearRuntimeConfigSnapshot,
+  createRuntimeConfigReader,
+  hashRuntimeConfigValue,
+  setRuntimeConfigAppliedHash,
   setRuntimeConfigSnapshot,
 } from "../../config/runtime-snapshot.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import type { GatewayRequestHandler } from "../../gateway/server-methods/types.js";
+import { createContext } from "../../gateway/server-plugin-in-process-dispatch.test-support.js";
 import {
   initializeGlobalHookRunner,
   resetGlobalHookRunner,
@@ -12,7 +21,7 @@ import * as caches from "../../plugins/plugin-cache.js";
 import { createEmptyPluginMetadataSnapshot } from "../../plugins/plugin-metadata-empty.test-support.js";
 import { createEmptyPluginRegistry } from "../../plugins/registry-empty.js";
 import * as runtimeScope from "../../plugins/runtime/generation-scope.js";
-import { GATEWAY_OWNER_ONLY_CORE_TOOLS } from "../../security/dangerous-tools.js";
+import { startOperatorMcpOAuthLink } from "../mcp-oauth-link.js";
 import * as modelScope from "../prepared-model-runtime-generation-scope.js";
 import type { PreparedModelRuntimePluginGeneration } from "../prepared-model-runtime.types.js";
 import * as callerScope from "./gateway-caller-context.js";
@@ -22,13 +31,47 @@ import { createOpenClawDelegateToolsForRun as createTools } from "./openclaw-del
 // mock-isolation: Observe delegated Gateway calls without executing privileged Gateway operations.
 vi.mock("./in-process-gateway.js", () => ({ callInProcessGatewayTool: vi.fn() }));
 
-const callGateway = vi.mocked(callInProcessGatewayTool);
+// mock-isolation: The delegate owns routing and authority, not the OAuth provider.
+vi.mock("../mcp-oauth-link.js", () => ({ startOperatorMcpOAuthLink: vi.fn() }));
 
-afterEach(() => resetGlobalHookRunner());
+// mock-isolation: The committed file is the Gateway writer's output, observed here without disk.
+vi.mock("../../config/config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../config/config.js")>()),
+  readConfigFileSnapshot: vi.fn(),
+}));
+
+const callGateway = vi.mocked(callInProcessGatewayTool);
+const startOperatorLink = vi.mocked(startOperatorMcpOAuthLink);
+const readCommittedConfig = vi.mocked(readConfigFileSnapshot);
+
+afterEach(() => {
+  resetGlobalHookRunner();
+  setRuntimeConfigAppliedHash(null);
+});
 
 beforeEach(() => {
   callGateway.mockReset();
+  startOperatorLink.mockReset();
+  // Default: the delegated commit is already the applied runtime revision.
+  readCommittedConfig.mockReset();
+  readCommittedConfig.mockResolvedValue(committedSnapshot({}));
+  setRuntimeConfigAppliedHash(hashRuntimeConfigValue({}));
 });
+
+function committedSnapshot(config: OpenClawConfig) {
+  return createConfigFileSnapshot({
+    path: "/synthetic/openclaw.json",
+    exists: true,
+    raw: JSON.stringify(config),
+    parsed: config,
+    sourceConfig: config,
+    runtimeConfig: config,
+    valid: true,
+    issues: [],
+    warnings: [],
+    legacyIssues: [],
+  });
+}
 
 type Options = Omit<Parameters<typeof createTools>[0], "sessionAgentId">;
 const runSessionKey = "agent:main:main";
@@ -36,6 +79,113 @@ function delegate(options: Options = {}) {
   const [tool] = createTools({ sessionAgentId: "main", runSessionKey, ...options });
   return tool ?? expect.fail("expected OpenClaw delegation tool");
 }
+
+it("returns the sign-in link only after the Gateway applies the committed server", async () => {
+  const cfg = {};
+  const committed = {
+    mcp: {
+      servers: {
+        linear: {
+          url: "https://mcp.linear.example/mcp",
+          transport: "streamable-http" as const,
+          auth: "oauth" as const,
+        },
+      },
+    },
+  };
+  const authorizationUrl = "https://linear.example/authorize?state=opaque";
+  setRuntimeConfigSnapshot(cfg);
+  setRuntimeConfigAppliedHash(hashRuntimeConfigValue(cfg));
+  // The delegated write returns once the file commits; hot reload applies it only
+  // after the delegate has already observed the unapplied commit once.
+  let reads = 0;
+  callGateway.mockImplementation(async () => {
+    readCommittedConfig.mockImplementation(async () => {
+      reads += 1;
+      if (reads === 2) {
+        setRuntimeConfigSnapshot(committed);
+        setRuntimeConfigAppliedHash(hashRuntimeConfigValue(committed));
+      }
+      return committedSnapshot(committed);
+    });
+    return { reply: "[openclaw] done: config.set", action: "none" };
+  });
+  startOperatorLink.mockResolvedValue({
+    status: "redirect",
+    serverName: "linear",
+    authorizationUrl,
+    redirectUrl: "https://gateway.example/oauth/mcp/callback",
+    usesPublicOrigin: true,
+  });
+  try {
+    const result = await delegate({
+      config: cfg,
+      senderIsOwner: true,
+      currentChatType: "direct",
+      isTurnTainted: () => false,
+    }).execute("add-and-connect", {
+      message: "Add Linear's MCP and connect it.",
+      connectMcpServer: "linear",
+    });
+    expect(result.details).toMatchObject({
+      reply: expect.stringContaining("[openclaw] done: config.set"),
+    });
+    expect(result.details).toMatchObject({ reply: expect.stringContaining(authorizationUrl) });
+    expect(result.details).toMatchObject({
+      reply: expect.stringContaining("After the page says you're connected, send any message"),
+    });
+    expect(startOperatorLink).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ cfg: committed, serverName: "linear" }),
+    );
+  } finally {
+    setRuntimeConfigAppliedHash(null);
+    clearRuntimeConfigSnapshot();
+  }
+});
+
+it.each([
+  { senderIsOwner: false },
+  { senderIsOwner: undefined },
+  { currentChatType: "group" as const },
+  { currentChatType: "channel" as const },
+  { currentChatType: undefined },
+  { isTurnTainted: () => true },
+  { isTurnTainted: undefined },
+])("does not deliver shared sign-in links without direct owner authority: %j", async (denied) => {
+  callGateway.mockResolvedValue({ reply: "Configuration checked." });
+  const result = await delegate({
+    config: {},
+    senderIsOwner: true,
+    currentChatType: "direct",
+    isTurnTainted: () => false,
+    ...denied,
+  }).execute("refused-connect", { message: "Connect Linear.", connectMcpServer: "linear" });
+  expect(result.details).toMatchObject({
+    reply: expect.stringContaining("MCP sign-in was not started."),
+  });
+  expect(startOperatorLink).not.toHaveBeenCalled();
+});
+
+it("reports sign-in as not done when the delegated setup did not commit the server", async () => {
+  callGateway.mockResolvedValue({ reply: "The requested export is unsupported and was not done." });
+  startOperatorLink.mockRejectedValue(new Error('Unknown MCP server "linear".'));
+  const result = await delegate({
+    config: {},
+    senderIsOwner: true,
+    currentChatType: "direct",
+    isTurnTainted: () => false,
+  }).execute("partial-connect", {
+    message: "Export my setup and connect Linear.",
+    connectMcpServer: "linear",
+  });
+  expect(result.details).toMatchObject({
+    reply: expect.stringContaining("The requested export is unsupported and was not done."),
+  });
+  expect(result.details).toMatchObject({
+    reply: expect.stringContaining('MCP sign-in for "linear" was not started: Unknown MCP server'),
+  });
+});
+
 function expectUnscoped() {
   expect(modelScope.getPreparedModelRuntimePluginGeneration()).toBeUndefined();
   expect(runtimeScope.getPluginRuntimeGenerationRegistry()).toBeUndefined();
@@ -53,12 +203,10 @@ it("admits each delegated call outside its caller generation without dropping ca
   };
   caches.bindPluginMetadataSnapshotCache(generation.pluginMetadataSnapshot, cache);
   const controller = new AbortController();
-  const approvalAuthorityCheck = vi.fn(() => true);
   const tool = delegate();
   const caller = {
     agentId: "main",
     sessionKey: runSessionKey,
-    approvalAuthorityCheck,
     approvalSignals: [controller.signal],
   };
   callGateway.mockImplementation(async () => {
@@ -85,36 +233,33 @@ it("admits each delegated call outside its caller generation without dropping ca
   expectUnscoped();
 });
 
-it("relays context and the completed approval outcome", async () => {
-  callGateway.mockResolvedValue({
-    sessionId: "ignored-by-client",
-    reply: "Applied.",
-    action: "none",
-  });
-  const tool = delegate({
-    runSessionKey: "agent:main:dm:one",
-    agentChannel: "webchat",
-    execSession: { permissionMode: "guarded" },
-  });
-  expect(tool.description).toContain("Gateway restart");
-  expect(tool.description).toContain("multiple named custom/local model endpoints");
-  expect(tool.description).toContain(
-    "provider IDs can be user-defined, while api selects the protocol",
+it("cancels a delegated Gateway wait while its handler remains unsettled", async () => {
+  const actual =
+    await vi.importActual<typeof import("./in-process-gateway.js")>("./in-process-gateway.js");
+  callGateway.mockImplementation(actual.callInProcessGatewayTool);
+  const started = createDeferred();
+  const release = createDeferred();
+  const handler: GatewayRequestHandler = async ({ respond }) => {
+    started.resolve();
+    await release.promise;
+    respond(true, { reply: "Applied.", action: "none" });
+  };
+  const context = createContext([["openclaw.chat", "operator.admin", "system-agent", handler]]);
+  const controller = new AbortController();
+  const stopped = new Error("synthetic turn stopped");
+  const pending = callerScope.withGatewayToolCallerIdentity(
+    { agentId: "main", sessionKey: runSessionKey, gatewayContextResolver: () => context },
+    () => delegate().execute("call-1", { message: "Check setup." }, controller.signal),
   );
-  expect(tool.description).toContain("approve in the Control UI");
-  expect(GATEWAY_OWNER_ONLY_CORE_TOOLS).toContain("openclaw");
-  const result = await tool.execute("call-1", { message: "Add channel." });
-  expect(callGateway).toHaveBeenCalledWith("openclaw.chat", {
-    sessionId: expect.stringMatching(/^delegate-[a-f0-9]{32}$/),
-    message: "Add channel.",
-    delegation: {
-      agentId: "main",
-      sessionKey: "agent:main:dm:one",
-      turnSourceChannel: "webchat",
-    },
-  });
-  expect(result.details).toEqual({ reply: "Applied." });
-  expect(Value.Check(tool.outputSchema!, result.details)).toBe(true);
+  const outcome = pending.catch((error: unknown) => error);
+  try {
+    await awaitGateBeforeSettlement(started.promise, pending, "Gateway handler not reached");
+    controller.abort(stopped);
+    expect(await Promise.race([outcome, yieldToScheduler()])).toBe(stopped);
+  } finally {
+    release.resolve();
+    await pending.catch(() => undefined);
+  }
 });
 
 it.each<[string, Options, boolean]>([
@@ -189,7 +334,10 @@ it.each<[string, Options, boolean]>([
   ],
   [
     "agent-restricted default",
-    { config: { agents: { entries: { main: { tools: { exec: { mode: "ask" } } } } } } },
+    {
+      agentChannel: "telegram",
+      config: { agents: { entries: { main: { tools: { exec: { mode: "ask" } } } } } },
+    },
     false,
   ],
   [
@@ -221,15 +369,19 @@ it.each<[string, Options, boolean]>([
       ),
   );
   expect(tool.description).toContain("Changes wait for the user to approve");
+  if (options.agentChannel === "telegram") {
+    expect(tool.description).toContain("approve in this chat");
+  }
   expect(callGateway.mock.calls[0]?.[1]).not.toHaveProperty("fullPermission");
   expect(callGateway.mock.calls[0]?.[1].delegation).not.toHaveProperty("fullPermission");
   expect(callerScope.getGatewayToolCallerIdentity()).toBeUndefined();
 });
 
-it("points telegram runs to in-chat approvals", () => {
-  expect(
-    delegate({ agentChannel: "telegram", execSession: { permissionMode: "guarded" } }).description,
-  ).toContain("approve in this chat");
+it("keeps setup self-delegation unavailable even when the configured user agent collides", () => {
+  const config = { agents: { entries: { openclaw: { tools: { alsoAllow: ["openclaw"] } } } } };
+  expect(createTools({ sessionAgentId: "openclaw", config })).toEqual([]);
+  expect(createTools({ sessionAgentId: "openclaw" })).toEqual([]);
+  expect(callGateway).not.toHaveBeenCalled();
 });
 
 it.each([true, undefined])(
@@ -354,3 +506,25 @@ it.each(["hook", "trusted"] as const)(
     });
   },
 );
+
+it("retains admitted live policy across config replacement and rechecks revocation", async () => {
+  const config = { tools: { openclaw: { autoApproveChanges: true } } };
+  setRuntimeConfigSnapshot(config);
+  const readDelegationConfig = createRuntimeConfigReader(config);
+  const pinnedConfig = structuredClone(config);
+  setRuntimeConfigSnapshot({ tools: { openclaw: { autoApproveChanges: false } } });
+  try {
+    const tool = delegate({ config: pinnedConfig, readDelegationConfig });
+    callGateway.mockImplementation(async () => {
+      const caller = callerScope.getGatewayToolCallerIdentity();
+      expect(caller?.fullPermission).toBe(false);
+      expect(() => caller?.assertAutoApproveChangesCurrent?.()).toThrow("autoApproveChanges");
+      setRuntimeConfigSnapshot(config);
+      expect(() => caller?.assertAutoApproveChangesCurrent?.()).not.toThrow();
+      return { reply: "Approval required." };
+    });
+    await tool.execute("pinned-policy", { message: "Change logging." });
+  } finally {
+    clearRuntimeConfigSnapshot();
+  }
+});

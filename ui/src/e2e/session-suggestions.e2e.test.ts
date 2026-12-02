@@ -275,7 +275,10 @@ suite.define(() => {
         const geometry = await caretTextGeometry(preview);
         const line = draft.slice(0, cursor).split("\n").length - 1;
         expect(geometry.height).toBeCloseTo(geometry.textHeight, 1);
-        expect(geometry.top).toBeCloseTo(geometry.textTop + line * geometry.lineHeight, 1);
+        // Each rendered line may round its fractional height to a layout unit.
+        expect(
+          Math.abs(geometry.top - (geometry.textTop + line * geometry.lineHeight)),
+        ).toBeLessThanOrEqual(0.5);
       }
     }
     for (const empty of ["", "\n\n"]) {
@@ -333,6 +336,24 @@ suite.define(() => {
     await expect(page.locator(".session-suggestion__text")).toHaveText("Try the focused change");
   });
 
+  it("shows an accepted suggestion as the approver's turn credited to its author", async () => {
+    const { page, gateway } = await openSuggestions("owner", {
+      presenceUsers: [presenceUser("owner", true), presenceUser("alice")],
+    });
+    await gateway.emitGatewayEvent("session.message", {
+      sessionKey: "main",
+      agentId: "main",
+      message: ownerMessage("why you no answer", {
+        id: "accepted-suggestion",
+        suggestedBy: { id: "alice", name: "Alice" },
+      }),
+    });
+    const group = page.locator(".chat-group.user", { hasText: "why you no answer" });
+    const credit = group.locator(".chat-message-source");
+    await expect(credit).toHaveText("Suggested by Alice");
+    await expect(group).not.toHaveClass(/chat-group--peer/);
+    await expect(group.locator(".chat-avatar")).not.toHaveText("SB");
+  });
   it("does not offer live-session commands in a viewer suggestion composer", async () => {
     const { page, gateway, composer } = await openSuggestions("viewer", {
       methodResponses: {
@@ -378,6 +399,7 @@ suite.define(() => {
       );
       const typingRow = page.locator('[data-virtual-row-key="presence:typing"]');
       const previewBubble = typingRow.locator(".agent-chat__typing-preview-text");
+      const caret = previewBubble.locator(".agent-chat__typing-caret");
 
       await page.clock.install();
       const ownerTyping = (preview?: string) => typingEvent(gateway, preview ? { preview } : {});
@@ -388,7 +410,11 @@ suite.define(() => {
       const typingAvatar = typingRow.locator(
         ".chat-message-avatar-anchor > :is(.chat-avatar, .chat-avatar-slot)",
       );
-      await expect(typingAvatar).toBeVisible();
+      const typingInitials = typingRow.locator(
+        ".chat-message-avatar-anchor .chat-avatar--sender-initials",
+      );
+      await expect(typingInitials).toBeVisible();
+      await expect(typingInitials).toHaveText("O");
       await expect(typingAvatar).toHaveCSS("position", "absolute");
 
       const draft = "yea, cool. Live drafts stream into the bubble now.";
@@ -399,15 +425,16 @@ suite.define(() => {
         await expect(previewBubble).toHaveText(visible);
       }
       await expect(typingRow.locator(".agent-chat__typing-preview-label")).toHaveText("Owner");
-      await expect(typingRow.locator(".agent-chat__typing-state")).toHaveText("is typing...");
+      await expect(typingRow.locator(".agent-chat__typing-state")).toHaveText("is typing…");
       await expect(typingRow.locator(".agent-chat__typing-bubble")).toHaveCount(0);
+      expect(await afterAnimation(caret)).not.toBe("none");
       const activeBox = await previewBubble.boundingBox();
       await page.clock.runFor(10_000);
       await expect(previewBubble).toHaveText(draft);
       await expect(typingRow.locator(".agent-chat__typing-state")).toHaveText("Draft");
       await expect(typingRow.locator(".sr-only")).toBeEmpty();
       expect(await previewBubble.boundingBox()).toEqual(activeBox);
-      expect(await afterAnimation(previewBubble)).toBe("none");
+      expect(await afterAnimation(caret)).toBe("none");
 
       await typingEvent(gateway, {
         actor: { type: "human", id: "zoe", label: "Zoe" },
@@ -447,10 +474,11 @@ suite.define(() => {
           await previewBubble.evaluate((element) => element.scrollWidth <= element.clientWidth),
         ).toBe(true);
       }
+      expect(await afterAnimation(caret)).not.toBe("none");
       await page.emulateMedia({ reducedMotion: "reduce" });
       await ownerTyping("مسودة لم ترسل بعد 👋");
       await expect(previewBubble).toHaveCSS("direction", "rtl");
-      expect(await afterAnimation(previewBubble)).toBe("none");
+      expect(await afterAnimation(caret)).toBe("none");
       await page.setViewportSize({ width: 1180, height: 760 });
       await page.evaluate(() => {
         document.documentElement.dataset.theme = "light";

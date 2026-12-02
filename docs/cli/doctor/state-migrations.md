@@ -18,6 +18,14 @@ When an agent schema needs an upgrade, Doctor defers legacy session-entry
 inspection until its stopped-writer schema repair finishes. This applies to
 PostgreSQL as well as SQLite.
 
+Before rewriting stored auth profiles, Doctor saves a verified backup of the
+owning database. SQLite stores keep a single-file backup; PostgreSQL stores keep
+an exact export directory with its matching anchor and original credential rows.
+Doctor checks the captured credentials and rotation state against its migration
+plan before rewriting either store. Keep the reported backup for recovery.
+This repair runs in the candidate Doctor during an update; the installed updater
+needs no change.
+
 Legacy text imports require valid UTF-8. If a source contains malformed bytes,
 Doctor warns and skips that source instead of storing replacement characters.
 Independent migrations continue. The original bytes remain in the source or its
@@ -114,6 +122,8 @@ repair; current delivery fields and unrelated stored values keep their values.
 ## Legacy state migration
 
 Runtime uses `~/.openclaw/openclaw.json` unless you select explicit paths.
+Doctor resolves the default layout from the current `HOME` or `USERPROFILE`,
+falling back to the operating system home when neither is set.
 For a default-layout install with only `~/.clawdbot`, Doctor stops the managed
 Gateway and drains database work, then renames that directory to `~/.openclaw`.
 Config preflight renames `clawdbot.json` inside it to `openclaw.json` when the
@@ -132,14 +142,11 @@ its original rollback paths, so a later failed update can refuse automatic
 rollback after relocation. It preserves the moved state and retained snapshots;
 follow its candidate-Doctor recovery guidance before restarting or downgrading.
 
-`openclaw doctor --fix` owns general persistent file-to-SQLite migrations. It validates and claims each recognized source, writes and verifies current-format rows, records a migration receipt, then removes the retired source. Gateway, node-host, and local CLI startup leave general legacy repair to Doctor. Normal versioned database opening, native initialization, and recovery of valid current config remain available.
+`openclaw doctor --fix` owns general persistent file-to-SQLite migrations. It validates and claims each recognized source, writes and verifies current-format rows, records a migration receipt, then removes the retired source. Gateway boot invokes the existing migration owners in place; node-host and local CLI startup leave general legacy repair to Doctor.
 
-The container image entrypoint automatically runs `openclaw doctor --fix --non-interactive`
-against the mounted state and config before starting the Gateway. If you override
-that entrypoint, run Doctor explicitly against the same mounts. Doctor performs
-the required legacy repairs under exclusive maintenance ownership and preserves
-verified SQLite copies before schema upgrades, along with its normal config
-backups and legacy-file archives. Gateway startup then checks runtime readiness.
+The container image entrypoint starts the Gateway directly against the mounted
+state and config. Boot converges supported schemas and legacy state before
+readiness; installed plugin packages converge in the background after readiness.
 An unsafe required store exits with code 78 and its specific reason. Refused default
 or system agents never produce a healthy readiness response. Unused legacy stores,
 including loose `agent/settings.json` files without an agent owner, remain untouched
@@ -311,8 +318,8 @@ Quarantined deletion records and unconfigured or mismatched stores still require
 explicit restoration. Runtime admission remains separate from Doctor's repair
 holds. Review the paths and use the
 noninteractive `openclaw agents add` command printed by Doctor to restore the
-intended agent, or `openclaw agents delete` to confirm deletion. An unconfigured
-agent must be restored before deletion. For a custom database filename, restore
+intended agent, or `openclaw agents delete` to confirm deletion. Restore an
+unconfigured held agent first so its store is verified before deletion. For a custom database filename, restore
 the original `session.store` configuration first; `agents add` refuses to create
 an empty replacement when it cannot select a held store. Doctor prints the exact
 restore and delete commands using the regular agent's ID, such as `main`.
@@ -415,6 +422,19 @@ Stop OpenClaw processes and back up both databases named in the warning before r
 
 For the retired QMD memory backend, including config rewrites and derived
 workspace cleanup, see [Migrating from QMD](/concepts/memory-builtin#migrating-from-qmd).
+
+Doctor also reclaims legacy memory reindex shadows named `<database>.tmp-<uuid>`
+and their SQLite companions once the primary has been archived as `.migrated`
+and no primary or primary companion remains. Every file in the shadow family
+must be a regular file at least 24 hours old. Doctor previews eligible files and
+declares them for migration backups. Every cleanup path also reports each file
+to standard error before removing it, including automatic Doctor migrations
+without a backup capture. Failed removals produce recoverable warnings.
+Live indexes, current `.memory-reindex-<uuid>` shadows,
+configured import sources (including aliases), and unresolved legacy recovery
+files remain untouched. Newly archived indexes
+become eligible on the next Doctor run. This repair runs in candidate Doctor;
+the installed updater needs no new protocol.
 
 This includes retired MCP OAuth files under `<state-dir>/mcp-oauth/*.json`. Stop the Gateway before repair. Doctor imports valid credentials into `<state-dir>/state/openclaw.sqlite`, preserves an existing SQLite session when both stores exist, drops the obsolete persisted OAuth `state` value, and uses its receipt to prevent a recreated stale file from resurrecting logged-out credentials. Retired `.lock` sidecars block the import: if Doctor reports a stale owner, verify that no older OpenClaw process is running, remove that sidecar, and rerun Doctor.
 

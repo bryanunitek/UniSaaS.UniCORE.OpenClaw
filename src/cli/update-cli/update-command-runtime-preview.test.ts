@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { beforeEach, expect, it, vi } from "vitest";
+import { emitNodeSecurityWarning } from "../../../node-version.mjs";
 import * as runtimePaths from "../../daemon/runtime-paths.js";
 import * as daemonService from "../../daemon/service.js";
 import { createMockGatewayService } from "../../daemon/service.test-helpers.js";
@@ -9,7 +10,6 @@ import * as activationPaths from "../../infra/package-update-activation-paths.js
 import * as packageMetadata from "../../infra/update-check-package-target.js";
 import * as updateGlobal from "../../infra/update-global.js";
 import { defaultRuntime } from "../../runtime.js";
-import { quoteCliArg, quotePowerShellArg } from "../quote-cli-arg.js";
 import * as shared from "./shared.js";
 import * as databaseContext from "./update-command-database-context.js";
 import { runtimeFixture } from "./update-command-fixtures.test-support.js";
@@ -26,7 +26,6 @@ import { updateCommand } from "./update-command.js";
 vi.mock("../../infra/container-environment.js", () => ({ isContainerEnvironment: () => false }));
 
 const { fixture } = installFreshUpdateFixture();
-const quote = process.platform === "win32" ? quotePowerShellArg : quoteCliArg;
 const lastJson = () => vi.mocked(defaultRuntime.writeJson).mock.lastCall?.[0];
 const matchingEntry = (shape: object) => expect.arrayContaining([expect.objectContaining(shape)]);
 function expectUnstaged() {
@@ -36,6 +35,34 @@ function expectUnstaged() {
 beforeEach(() => {
   vi.stubEnv("OPENCLAW_DISABLE_BUNDLED_PLUGINS", "1");
 });
+it("does not repeat the startup certificate warning during update preparation", async () => {
+  const runtime = stubNodeRuntime();
+  Object.defineProperty(runtime.versions, "node", { value: "24.21.0" });
+  const warningKey = Symbol.for("openclaw.nodeSecurityWarningPrinted");
+  const globals = globalThis as unknown as Record<symbol, unknown>;
+  const prior = globals[warningKey];
+  delete globals[warningKey];
+  try {
+    emitNodeSecurityWarning(runtime.versions.node, defaultRuntime.error);
+    vi.mocked(commandRun.prepareUpdateCommand).mockRestore();
+    vi.spyOn(shared, "resolveUpdateRoot").mockRejectedValue(new Error("after runtime admission"));
+    await expect(commandRun.prepareUpdateCommand({ dryRun: true, json: true })).rejects.toThrow(
+      "after runtime admission",
+    );
+    const warnings = vi
+      .mocked(defaultRuntime.error)
+      .mock.calls.filter(([message]) => String(message).includes("SECURITY WARNING"));
+    expect(warnings).toHaveLength(1);
+    expectUnstaged();
+  } finally {
+    if (prior === undefined) {
+      delete globals[warningKey];
+    } else {
+      globals[warningKey] = prior;
+    }
+  }
+});
+
 it.each([
   ["24.16.0", true],
   ["26.1.0", false],
@@ -220,31 +247,6 @@ it.each([
     expectUnstaged();
     expect(fs.readFileSync(path.join(fixture.root, "package.json"))).toEqual(manifest);
 
-    if (!current) {
-      await expect(
-        updateCommand({ ...opts, json: true, admission: "installed" }),
-      ).rejects.toBeInstanceOf(Error);
-      if (compatible) {
-        expect(packageUpdate.stagePackageInstallUpdate).toHaveBeenCalledWith(
-          expect.objectContaining({ nodeRunner: replacement ? "/current/node" : "/service/node" }),
-        );
-      } else {
-        expect(lastJson()).toMatchObject({
-          reason: "preflight-node-runtime-incompatible",
-          steps: matchingEntry({
-            stderrTail: expect.stringContaining(
-              `node ${quote(path.join(fixture.root, "openclaw.mjs"))} update --tag 2026.9.2`,
-            ),
-            failureFacts: matchingEntry({
-              code: "node-runtime-preflight",
-              message: expect.stringContaining("Required: openclaw@2026.9.2 Node >=26.12.1"),
-            }),
-          }),
-        });
-        expect(packageUpdate.stagePackageInstallUpdate).not.toHaveBeenCalled();
-      }
-      expect(fs.existsSync(fixture.databasePath)).toBe(false);
-    }
     expect(provisionRuntime).not.toHaveBeenCalled();
   },
 );

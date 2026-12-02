@@ -26,14 +26,15 @@ export const OLLAMA_CLOUD_DEFAULT_MODELS = [
   {
     id: "minimax-m2.7",
     contextWindow: 196_608,
-    // https://platform.minimax.io/docs/api-reference/text-chat
-    maxTokens: 204_800,
+    // Ollama Cloud rejects larger requests: "exceeds model's maximum output tokens (131072)".
+    maxTokens: 131_072,
     capabilities: ["completion", "thinking", "tools"],
   },
   {
     id: "minimax-m3",
     contextWindow: 524_288,
-    maxTokens: 524_288,
+    // Ollama Cloud caps output at 131,072 tokens and rejects a larger request.
+    maxTokens: 131_072,
     capabilities: ["completion", "thinking", "tools", "vision"],
   },
   {
@@ -66,18 +67,17 @@ export function resolveOllamaCloudDefaultModel(modelId: string) {
 }
 
 /**
- * Hosted Ollama output budget. Local models return undefined and take the shared
- * context-sized default, which keeps prompt room inside the local num_ctx.
+ * Hosted Ollama output budget, curated list only. Ollama's API reports no
+ * per-model output limit and a context window is never a safe output budget,
+ * so uncurated cloud models return undefined and take the shared unknown-limit
+ * default on their full window (32,768 for large windows).
  */
 export function resolveOllamaOutputBudget(params: {
   modelId: string;
-  contextWindow?: number;
   remote?: boolean;
 }): number | undefined {
   return params.remote || isCloudModelRef(params.modelId)
-    ? (resolveOllamaCloudDefaultModel(params.modelId)?.maxTokens ??
-        params.contextWindow ??
-        OLLAMA_DEFAULT_CONTEXT_WINDOW)
+    ? resolveOllamaCloudDefaultModel(params.modelId)?.maxTokens
     : undefined;
 }
 

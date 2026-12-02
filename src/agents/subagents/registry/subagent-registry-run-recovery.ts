@@ -1,3 +1,4 @@
+import { adoptGoalContinuationReturn } from "../../../auto-reply/reply/goal-continuation-return.js";
 import type { GatewayContextResolver } from "../../../gateway/server-methods/types.js";
 import { captureOperatorToolGatewayContinuationContext } from "../../../gateway/server-plugin-in-process-dispatch.js";
 import {
@@ -195,6 +196,7 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
     childAgentId?: string;
     runId: string;
     task: string;
+    sessionEntry?: SubagentRunRecord["childSessionIdentity"];
     /** Exact paused owner captured by explicit task-resume admission. */
     expected?: SubagentRunRecord;
     gatewayContextResolver?: GatewayContextResolver;
@@ -222,6 +224,13 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
     if (!paused || (params.expected && !isSameSubagentRunOwner(paused, params.expected))) {
       return false;
     }
+    let refreshCompletionAuthority: true | undefined;
+    try {
+      // A surviving requester owns the whole cohort, including this successor.
+      subagentRuns.runWithCompletionAuthority(paused, () => undefined);
+    } catch {
+      refreshCompletionAuthority = true;
+    }
     return this.replaceSubagentRunAfterSteer({
       assertCurrent: params.assertCurrent,
       retainAdmission: params.retainAdmission,
@@ -230,10 +239,11 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
       previousRunId: paused.runId,
       nextRunId: runId,
       expected: paused,
+      sessionEntry: params.sessionEntry,
       // A paused row is terminal by construction; adoption is exactly the case the
       // ended-source gate exists to keep out of unrelated replacement callers.
       allowEndedSource: true,
-      refreshCompletionAuthority: true,
+      refreshCompletionAuthority,
       // The original requester is idle behind its own yield, so its wake credential
       // is the only path back to it once this follow-up settles.
       preserveRequesterSettleWake: true,
@@ -314,7 +324,7 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
     preserveCompletedRun?: boolean;
     /** An explicitly admitted paused follow-up owns fresh completion authority. */
     refreshCompletionAuthority?: true;
-    /** Current admitted child identity for a new task, never a historical task rebind. */
+    /** Admitted identity for a new task or verification of a paused task's Goal return. */
     sessionEntry?: SubagentRunRecord["childSessionIdentity"];
     preserveFrozenResultFallback?: boolean;
     // A follow-up that continues a paused run inherits the original requester's
@@ -358,7 +368,7 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
     const refreshCompletionAuthority =
       preserveCompletedRun || replaceParams.refreshCompletionAuthority === true;
     const authority = refreshCompletionAuthority
-      ? await captureOperatorToolGatewayContinuationContext()
+      ? await captureOperatorToolGatewayContinuationContext(undefined, { retainRequester: true })
       : undefined;
     let custodyTransferred = false;
     const runIds = new Set([
@@ -491,6 +501,7 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
             accumulatedRuntimeMs,
             endedReason: undefined,
             pauseReason: undefined,
+            waitForMessage: undefined,
             endedHookEmittedAt: undefined,
             browserCleanupDispatchedAt: undefined,
             deleteCleanupDispatchedAt: undefined,
@@ -559,7 +570,7 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
           } else if (previousRunId !== nextRunId) {
             postimages.set(previousRunId, null);
           }
-          return { value: { source, next }, postimages };
+          return { value: { source, next }, postimages, removalReason: "superseded" };
         },
         {
           runs: this.options.runs,
@@ -582,6 +593,16 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
             );
             if (!preserveCompletedRun) {
               subagentRuns.transferCompletionAuthority(value.source, next);
+              if (
+                replaceParams.preserveRequesterSettleWake &&
+                value.source.pauseReason === "sessions_yield"
+              ) {
+                adoptGoalContinuationReturn(
+                  value.source,
+                  next,
+                  replaceParams.sessionEntry ?? replaceParams.successor?.childSessionIdentity,
+                );
+              }
             }
             if (refreshCompletionAuthority && authority) {
               // The newly admitted caller replaces predecessor custody, including
@@ -603,6 +624,7 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
                 requesterRunInstance?.runId === next.requesterTurnRunId
                   ? requesterRunInstance
                   : undefined,
+                sameRequesterTask ? subagentRuns.getRequesterCompletion(next) : undefined,
               );
               custodyTransferred = true;
             }

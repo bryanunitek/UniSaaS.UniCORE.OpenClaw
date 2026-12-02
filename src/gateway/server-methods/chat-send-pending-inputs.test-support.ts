@@ -35,6 +35,7 @@ import { getTestPluginRegistry } from "../test-helpers.plugin-registry.js";
 import { releaseGatewaySessionStoreFixture } from "../test/server-sessions-resources.test-helpers.js";
 import { createWorkerSessionPlacementStore } from "../worker-environments/placement-store.js";
 import { handleChatSend } from "./chat-send-handler.js";
+import { bindInProcessRequestMutationAuthority } from "./session-mutation-guards.js";
 import type { GatewayClient, RespondFn } from "./types.js";
 
 export function setClientProfile(
@@ -76,14 +77,20 @@ export function useBrowserFollowupFixture() {
       transientProjectionFailures?: number;
       persistDuringDispatch?: boolean;
       storage?: "durable" | "memory";
+      perAgentStore?: boolean;
     } = {},
   ) {
     if (options.deviceIdentity !== false) {
       await loadOrCreateProcessDeviceIdentityAsync();
     }
     const active = options.active !== false;
-    const storePath = path.join(temporaryDirs.make("openclaw-chat-custody-"), "sessions.json");
-    testState.sessionStorePath = storePath;
+    const root = temporaryDirs.make("openclaw-chat-custody-");
+    const storePath = options.perAgentStore
+      ? path.join(root, "main", "sessions", "sessions.json")
+      : path.join(root, "sessions.json");
+    testState.sessionStorePath = options.perAgentStore
+      ? path.join(root, "{agentId}", "sessions", "sessions.json")
+      : storePath;
     const memoryIncognito = options.storage === "memory";
     const scope = {
       agentId: "main",
@@ -101,6 +108,7 @@ export function useBrowserFollowupFixture() {
       ...(options.sandbox ? { sandbox: options.sandbox } : {}),
     };
     await writeSessionStore({
+      storePath,
       entries: {
         ...(!memoryIncognito ? { [scope.sessionKey]: entry } : {}),
         unrelated: {
@@ -249,13 +257,19 @@ export function useBrowserFollowupFixture() {
         isWebchatConnect: () => true,
       } as const;
       if (binding) {
-        await handleGatewayRequest({
-          ...request,
-          req: { ...request.req, expectedProfileId: binding.expectedProfileId },
-          signal: binding.signal,
-          sessionMutationCommitGuard: binding.sessionMutationCommitGuard,
-          extraHandlers: { "chat.send": handler },
-        });
+        await handleGatewayRequest(
+          bindInProcessRequestMutationAuthority(
+            {
+              ...request,
+              req: { ...request.req, expectedProfileId: binding.expectedProfileId },
+              signal: binding.signal,
+              sessionMutationCommitGuard: binding.sessionMutationCommitGuard,
+              extraHandlers: { "chat.send": handler },
+            },
+            undefined,
+            undefined,
+          ),
+        );
       } else {
         await withPluginRuntimeGatewayRequestScope(
           { context, isWebchatConnect: request.isWebchatConnect },

@@ -24,14 +24,13 @@ import {
   resolveCliExecutionAuthProfileId,
 } from "../cli-execution-auth.js";
 import { isClaudeCliProvider } from "../cli-output-records.js";
-import { runCliAgent } from "../cli-runner.js";
 import { hasCliLiveSession } from "../cli-runner/cli-live-session-registry.js";
 import { buildCliMcpDelegationCapabilityBinding } from "../cli-runner/mcp-grant-context.js";
 import { resolveCliRuntimeToolsAllow } from "../cli-runner/tool-policy.js";
 import {
   clearCliSessionInStore,
   buildCliSessionForkRunParams,
-  restoreCliSessionForkInStore,
+  armCliSessionForkInStore,
 } from "../cli-session-store.js";
 import {
   getCliSessionBinding,
@@ -52,6 +51,7 @@ import {
   getGeneratedMediaTaskIdsForSessionKey,
   hasNewGeneratedMediaTaskForSessionKey,
 } from "../media-generation-activity.js";
+import { resolveTurnCyberAccessProgram } from "../model-catalog-access-programs.js";
 import { isCliProvider } from "../model-selection.js";
 import { hasVerifiedRequesterCompletionHandoff } from "../requester-tool-policy.js";
 import { buildAgentRuntimeAuthPlan } from "../runtime-plan/auth.js";
@@ -312,6 +312,7 @@ export async function runAgentAttempt(params: AgentAttemptParams) {
       ? "openclaw"
       : undefined);
   if (!isRawModelRun && isCliExecutionProvider) {
+    const { runCliAgent } = await import("../cli-runner.js");
     const expectedLifecycleRevision = params.sessionEntry?.lifecycleRevision;
     return withAdmittedCliCandidate(
       {
@@ -343,9 +344,17 @@ export async function runAgentAttempt(params: AgentAttemptParams) {
         readMode: "writable",
         getSessionEntry: () => params.sessionEntry,
         classifyResult: params.classifyResult,
+        onCompactionAccounting: params.onCompactionAccounting,
       },
-      async ({ sessionEntry, cliSessionBinding, assertSettlementCurrent, settleResult }) => {
-        const accessProgram = params.cyberAccessProgram ?? sessionEntry?.cyberAccessProgram;
+      async (turn) => {
+        const { sessionEntry, cliSessionBinding, assertSettlementCurrent, settleResult } = turn;
+        const accessProgram = resolveTurnCyberAccessProgram({
+          program: params.cyberAccessProgram ?? sessionEntry?.cyberAccessProgram,
+          provider: params.providerOverride,
+          model: params.modelOverride,
+          noticeScope: `log:${params.sessionKey ?? params.sessionId}`,
+          notify: (notice) => log.info(notice),
+        });
         if (accessProgram !== undefined && accessProgram !== "standard") {
           throw new Error(
             "Daybreak access is unsupported by this CLI runtime. Select Standard or use the OpenClaw or native Codex runtime.",
@@ -404,6 +413,10 @@ export async function runAgentAttempt(params: AgentAttemptParams) {
                 assertCommitAllowed: assertSettlementCurrent,
               }
             : undefined;
+        const applyBindingUpdate = (entry: AgentAttemptParams["sessionEntry"]) => {
+          params.sessionEntry = entry ?? params.sessionEntry;
+          return Boolean(entry);
+        };
         const clearCliBinding = async (expectedCliSessionId?: string) => {
           if (!mutableCliSessionStore) {
             return false;
@@ -413,8 +426,7 @@ export async function runAgentAttempt(params: AgentAttemptParams) {
             ...(expectedCliSessionId !== undefined ? { expectedCliSessionId } : {}),
             ...mutableCliSessionStore,
           });
-          params.sessionEntry = cleared ?? params.sessionEntry;
-          return Boolean(cleared);
+          return applyBindingUpdate(cleared);
         };
         const prepareCliSessionBinding = async () => {
           if (!isClaudeCliProvider(cliExecutionProvider) || !cliSessionBinding?.sessionId) {
@@ -475,6 +487,7 @@ export async function runAgentAttempt(params: AgentAttemptParams) {
               bootstrapPromptWarningSignaturesSeen,
             }),
             diagnosticOwner,
+            publishContext: turn.publishContext,
             sessionEntry: params.sessionEntry,
             storePath: params.storePath,
             persistAssistantTranscript:
@@ -497,6 +510,15 @@ export async function runAgentAttempt(params: AgentAttemptParams) {
             cliSessionId: cliSessionBinding?.sessionId,
             cliSessionBinding,
             forkCliSessionOnResume: cliSessionBinding?.forkNextResume === true,
+            // A preserved binding stays as-is; otherwise a lost first turn keeps its native session.
+            persistStoppedFirstCliSession: params.preserveCliSessionBinding
+              ? undefined
+              : (binding) =>
+                  turn.persistStoppedFirstSession({
+                    binding,
+                    expectedSession: sessionEntry,
+                    sessionStore: params.sessionStore,
+                  }),
             ...(forkStoreParams
               ? buildCliSessionForkRunParams(
                   {
@@ -504,9 +526,7 @@ export async function runAgentAttempt(params: AgentAttemptParams) {
                     assertCommitAllowed: assertSettlementCurrent,
                     abortSignal: params.deferredLifecycle?.signal ?? params.opts.abortSignal,
                   },
-                  (entry) => {
-                    params.sessionEntry = entry;
-                  },
+                  applyBindingUpdate,
                 )
               : {}),
             authProfileId: cliAuthProfileId,
@@ -548,9 +568,7 @@ export async function runAgentAttempt(params: AgentAttemptParams) {
                       `CLI session stalled, arming forked recovery: provider=${sanitizeForLog(cliExecutionProvider)} sessionKey=${forkStoreParams.sessionKey}`,
                     );
 
-                    const armed = await restoreCliSessionForkInStore(forkStoreParams);
-                    params.sessionEntry = armed ?? params.sessionEntry;
-                    return Boolean(armed);
+                    return applyBindingUpdate(await armCliSessionForkInStore(forkStoreParams));
                   },
                 }
               : {}),

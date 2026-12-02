@@ -8,7 +8,7 @@ import { loadTranscriptEvents } from "../config/sessions/session-accessor.js";
 import { MemoryCliSessionHistoryIndex } from "../gateway/cli-session-history-index-memory.js";
 import { upsertSessionEntry } from "../plugin-sdk/session-store-runtime.js";
 import { useSessionStoreTempDirs } from "../test-utils/session-state-cleanup.js";
-import type { CliOutput } from "./cli-output-contracts.js";
+import type { CliNativeReply, CliOutput } from "./cli-output-contracts.js";
 import { transformCliResultText } from "./cli-output-results.js";
 import { createClaudeParser, joinJsonlFrames } from "./cli-output.test-helpers.js";
 import { runPreparedCliAgent } from "./cli-runner.js";
@@ -19,25 +19,65 @@ const { execute } = vi.hoisted(() => ({ execute: vi.fn() }));
 // mock-isolation: supply parsed output without spawning a backend.
 vi.mock("./cli-runner/execute.runtime.js", () => ({ executePreparedCliRun: execute }));
 const dirs = useSessionStoreTempDirs(afterAll, "cli-history-owner-");
+
 afterAll(clearRuntimeConfigSnapshot);
 
+async function prepareHistoryRun(sessionId: string, runId: string) {
+  setRuntimeConfigSnapshot({});
+  const root = dirs.make();
+  const target = {
+    agentId: "main",
+    sessionId,
+    sessionKey: `agent:main:${sessionId}`,
+    storePath: path.join(root, "agents/main/agent/openclaw-agent.sqlite"),
+  };
+  await upsertSessionEntry({
+    ...target,
+    entry: { sessionId, updatedAt: Date.now() },
+  });
+  const context = buildPreparedCliRunContext({
+    sessionTarget: target,
+    workspaceDir: root,
+    runId,
+  });
+  Object.assign(context.params, {
+    config: {},
+    storePath: target.storePath,
+    persistAssistantTranscript: true,
+  });
+  return { target, context };
+}
+
+it("anchors a silent Claude final without delivering its text", async () => {
+  const { target, context } = await prepareHistoryRun("silent", "silent-run");
+  context.params.messageChannel = "webchat";
+  execute.mockResolvedValue({
+    text: "NO_REPLY",
+    sessionId: "native",
+    resumeCheckpointId: "silent-uuid",
+  });
+  const result = await runPreparedCliAgent(context);
+  expect(result.meta.terminalReply).toEqual({ disposition: "silent" });
+  expect(result.payloads).toBeUndefined();
+  expect(await loadCliSessionHistoryMessages({ sessionTarget: target })).toMatchObject([
+    {
+      content: [{ type: "text", text: "NO_REPLY" }],
+      __openclaw: { importedFrom: "claude-cli", cliSessionId: "native", externalId: "silent-uuid" },
+    },
+  ]);
+});
+
 // Completed held answers are not narration: canonical consumers need both results.
-it.each([false, true])(
-  "retains held answers in canonical history (transformed=%s)",
-  async (transformed) => {
-    setRuntimeConfigSnapshot({});
-    const root = dirs.make();
-    const target = {
-      agentId: "main",
-      sessionId: "held-answer",
-      sessionKey: "agent:main:held-answer",
-      storePath: path.join(root, "agents/main/agent/openclaw-agent.sqlite"),
-    };
-    await upsertSessionEntry({
-      ...target,
-      entry: { sessionId: target.sessionId, updatedAt: Date.now() },
-    });
-    const parser = createClaudeParser();
+it.each([
+  { transformed: false, finalInterim: false },
+  { transformed: true, finalInterim: false },
+  { transformed: false, finalInterim: true },
+])(
+  "retains held answers and deduplicates the final interim result in canonical history (%j)",
+  async ({ transformed, finalInterim }) => {
+    const { target, context } = await prepareHistoryRun("held-answer", "held-answer-run");
+    const replies: CliNativeReply[] = [];
+    const parser = createClaudeParser({ onNativeReply: (reply) => replies.push(reply) });
     for (const [index, text] of ["PARENT_COMPLETE", "CHILD_COMPLETE"].entries()) {
       parser.push(
         joinJsonlFrames(
@@ -52,7 +92,7 @@ it.each([false, true])(
             subtype: "success",
             result: text,
             session_id: "native-held",
-            ...(index === 0 ? { openclaw_interim_result: true } : {}),
+            ...(index === 0 || finalInterim ? { openclaw_interim_result: true } : {}),
           },
           "",
         ),
@@ -69,16 +109,14 @@ it.each([false, true])(
     if (!output) {
       throw new Error("Expected completed CLI output");
     }
-    execute.mockResolvedValue(transformed ? transformCliResultText(output, replacements) : output);
-    const context = buildPreparedCliRunContext({
-      sessionTarget: target,
-      workspaceDir: root,
-      runId: "held-answer-run",
-    });
-    Object.assign(context.params, {
-      config: {},
-      storePath: target.storePath,
-      persistAssistantTranscript: true,
+    // The process layer applies output replacements before the runner sees replies or output.
+    execute.mockImplementation(async (_context, _session, options) => {
+      for (const reply of replies) {
+        options?.onNativeReply?.(
+          transformed ? { ...reply, text: reply.text.replace("COMPLETE", "DONE") } : reply,
+        );
+      }
+      return transformed ? transformCliResultText(output, replacements) : output;
     });
     if (transformed) {
       context.backendResolved.textTransforms = { output: replacements };
@@ -127,17 +165,7 @@ it.each([
   { transformed: false, interrupted: true, yielded: false },
   { transformed: false, interrupted: false, yielded: true },
 ])("settles Claude history safely: %j", async ({ transformed, interrupted, yielded }) => {
-  const root = dirs.make();
-  const target = {
-    agentId: "main",
-    sessionId: "ownership",
-    sessionKey: "agent:main:ownership",
-    storePath: path.join(root, "agents/main/agent/openclaw-agent.sqlite"),
-  };
-  await upsertSessionEntry({
-    ...target,
-    entry: { sessionId: target.sessionId, updatedAt: Date.now() },
-  });
+  const { target, context } = await prepareHistoryRun("ownership", "owner-run");
   const replacements = [{ from: "Done", to: "Finished" }];
   const parsed: CliOutput = {
     text: "Checking now\nChecking inputs\nDone",
@@ -149,17 +177,6 @@ it.each([
   };
   // The process layer applies output replacements before the runner sees the result.
   execute.mockResolvedValue(transformed ? transformCliResultText(parsed, replacements) : parsed);
-  const context = buildPreparedCliRunContext({
-    sessionTarget: target,
-    workspaceDir: root,
-    runId: "owner-run",
-  });
-  Object.assign(context.params, {
-    config: {},
-    storePath: target.storePath,
-    persistAssistantTranscript: true,
-    provider: "claude-cli",
-  });
   if (transformed) {
     context.backendResolved.textTransforms = { output: replacements };
   }

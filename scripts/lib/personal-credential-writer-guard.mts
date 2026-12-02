@@ -1,6 +1,10 @@
 import * as ts from "typescript/ast";
 import { SymbolFlags, type Symbol } from "typescript/sync";
-import type { NativeTypeScriptProject } from "./native-typescript.mts";
+import {
+  containsTrigger,
+  identifierTokens,
+  type NativeTypeScriptProject,
+} from "./native-typescript.mts";
 
 const accounts = "src/state/user-model-accounts.ts";
 const profileMerge = "src/state/user-profiles-merge.ts";
@@ -33,6 +37,7 @@ const authSqlite = "src/agents/auth-profiles/sqlite.ts";
 const authStore = "src/agents/auth-profiles/store.ts";
 const authRuntime = "src/agents/auth-profiles/store-runtime.ts";
 const authUpdate = "src/agents/auth-profiles/store-update.ts";
+const authUpdater = "src/agents/auth-profiles/store-updater.ts";
 const authEnrollment = "src/agents/auth-profiles/authorization-enrollment.ts";
 const authEnrollmentRuntime = "src/agents/auth-profiles/authorization-enrollment-runtime.ts";
 const authKernel = "src/agents/auth-profiles/store-update.worker.ts";
@@ -96,16 +101,20 @@ const publicationWriters = new Map<string, readonly string[]>([
     key(sharedPublication, "writeGitHubPublicationExecutionInDatabase"),
     [key(sharedPublication, "createGitHubPublicationExecutionStoreInDatabase")],
   ],
+  [
+    key(personalPublication, "requirePersonalGitHubPublicationConfirmationInDatabase"),
+    [key(personalPublication, "githubPublications.personalRestart")],
+  ],
   ...[
     "claimPersonalGitHubPublicationInDatabase",
     "writePersonalGitHubPublicationInDatabase",
-    "requirePersonalGitHubPublicationConfirmationInDatabase",
     "markPersonalGitHubPublicationReportedInDatabase",
   ].map((name): [string, string[]] => [
     key(personalPublication, name),
     [key(publicationWorker, "personalMutation")],
   ]),
   ...[
+    "reopenRepositoryGitHubPublicationInDatabase",
     "bindRepositoryGitHubPublicationCheckpointInDatabase",
     "failRepositoryGitHubPublicationPreparationInDatabase",
     "writeRepositoryGitHubPublicationInDatabase",
@@ -153,7 +162,7 @@ const authCredentialCallers = new Map<string, readonly string[]>([
   [
     key(authUpdate, "runAuthProfileStoreUpdate"),
     [
-      key(authUpdate, "createAuthProfileStoreUpdater/updateAuthProfileStoreWithLock"),
+      key(authUpdater, "createAuthProfileStoreUpdater/updateAuthProfileStoreWithLock"),
       key(authProfiles, "removeAuthProfileTargetsWithLocks"),
       key(authProfiles, "removeAuthProfileTargetsWithLocks/publish"),
       key("src/agents/auth-profiles/upsert-with-lock.ts", "persistAuthProfileBatch"),
@@ -284,7 +293,7 @@ const authCredentialCallers = new Map<string, readonly string[]>([
     ],
   ],
   [
-    key(authUpdate, "createAuthProfileStoreUpdater"),
+    key(authUpdater, "createAuthProfileStoreUpdater"),
     [key(authStore, "createAuthProfileStoreRuntime")],
   ],
   [
@@ -323,12 +332,23 @@ const genericCredentialCallers = new Map<string, readonly string[]>([
       key("src/state/local-onboarding-state.worker.ts", "localOnboarding.complete"),
       // installationCountStateKey is fixed to telemetry.installationCount.<endpoint hash>.
       key("src/infra/telemetry-store.worker.ts", "telemetry.claimInstallationCount"),
+      // Pairing receipts are fixed to devicePairing.openclawIdNode.<peer>, never credential keys.
+      key("src/infra/device-pairing-openclaw-id.worker.ts", "consumeOpenClawIdNodePairingInWorker"),
+      // Fixed update recovery/cohort prefixes cannot address authProfiles.store.
+      ...[
+        "beginPluginCohortRecovery",
+        "writePluginCohortRecovery",
+        "recordPluginCohortIndexPublicationInDatabase",
+        "recordPluginCohortMigrationPublicationInDatabase",
+      ].map((name) => key("src/infra/update-run-recovery-store.ts", name)),
     ],
   ],
   [
     key(machineState, "updateConfigMachineStateInDatabase"),
     [
       key(machineState, "updateConfigMachineState"),
+      // Deletes only the exact run/transaction-bound update recovery pair.
+      key("src/infra/update-run-recovery-store.ts", "deletePluginCohortRecovery"),
       // Both receipt writers construct only automation-default: keys in their kernel.
       ...["recordDefaultProactiveJobInDatabase", "recordConvertedProactiveJobInDatabase"].map(
         (name) => key("src/cron/proactive-job-receipt.kernel.ts", name),
@@ -535,6 +555,16 @@ const callers = new Map<string, readonly string[]>([
     [key("src/config/sessions/session-sharing-store.worker.ts", "bindSqliteWorkerBackend/execute")],
   ]),
   [
+    key(sessionMembers, "addSessionMemberInTransaction"),
+    [
+      key(sessionMembers, "addSessionMember"),
+      key(
+        "src/config/sessions/session-accessor.sqlite-involvement.worker.ts",
+        "updateSessionProfileInvolvementInTransaction",
+      ),
+    ],
+  ],
+  [
     key(sessionArtifacts, "clearSessionCollaborationForKey"),
     [
       key(
@@ -699,7 +729,15 @@ const exclusiveMaintenanceCallers = new Map([
 
 // Counts shrink freely. An additional sink, even in an existing function, needs review.
 const sinks = new Map<string, number>([
-  ...["addSessionMember", "removeSessionMember"].map((name): [string, number] => [
+  // Private restore output copies the validated named pair verbatim under parent exclusion.
+  [
+    key(
+      "src/infra/update-database-restore-source.ts",
+      "prepareUpdateDatabaseRestoreSourceInProcess",
+    ),
+    2,
+  ],
+  ...["addSessionMemberInTransaction", "removeSessionMember"].map((name): [string, number] => [
     key(sessionMembers, name),
     1,
   ]),
@@ -896,6 +934,10 @@ const credentialCommandOwners = new Map([
 ]);
 
 const repeatedEdges = new Map([
+  [
+    `${key(machineState, "writeConfigMachineStateInDatabase")}<-${key("src/infra/update-run-recovery-store.ts", "beginPluginCohortRecovery")}`,
+    2,
+  ],
   ...[
     key(
       "src/config/sessions/session-accessor.sqlite-canonical-repair.ts",
@@ -986,9 +1028,11 @@ function operation(node: ts.Node): string {
 
 /** Extend the existing worker-ratchet semantic snapshot; no second compiler or runtime guard. */
 export function inspectPersonalCredentialWriters(
-  sources: readonly { file: string; source: ts.SourceFile }[],
+  sources: readonly { file: string; source: ts.SourceFile; text: string }[],
   checker: NativeTypeScriptProject["project"]["checker"],
+  symbolsAt: (nodes: readonly ts.Node[]) => (Symbol | undefined)[],
 ): string[] {
+  const symbolAt = (node: ts.Node) => symbolsAt([node])[0];
   const approvedCallers = new Map([...callers, ...exclusiveMaintenanceCallers]);
   const protectedDeclarations = new Map<ts.Node, string>();
   const names = new Set(
@@ -998,8 +1042,18 @@ export function inspectPersonalCredentialWriters(
   );
   const aliases: [string, string][] = [];
   const bindingNames: (ts.Identifier | ts.StringLiteral)[] = [];
-  for (const { file, source } of sources) {
-    const visit = (node: ts.Node) => {
+  // Elsewhere only import/export declarations, found through their keywords, add facts.
+  const approvedFiles = new Set(
+    [...approvedCallers.keys()].map((entry) => entry.slice(0, entry.indexOf(":"))),
+  );
+  const moduleKeywords = /\b(?:import|export)\b/g;
+  for (const { file, source, text } of sources) {
+    const descend = approvedFiles.has(file) ? () => true : containsTrigger(text, moduleKeywords);
+    const visit = (node: ts.Node, declaration = false) => {
+      // Type subtrees hold no value declarations or specifiers; skip them before they materialize.
+      if (ts.isTypeNode(node)) {
+        return;
+      }
       if (
         (ts.isFunctionDeclaration(node) ||
           ts.isFunctionExpression(node) ||
@@ -1033,9 +1087,12 @@ export function inspectPersonalCredentialWriters(
       } else if (ts.isImportClause(node) && node.name) {
         bindingNames.push(node.name);
       }
-      node.forEachChild(visit);
+      const whole = declaration || ts.isImportDeclaration(node) || ts.isExportDeclaration(node);
+      if (whole || descend(node)) {
+        node.forEachChild((child) => visit(child, whole));
+      }
     };
-    source.forEachChild(visit);
+    source.forEachChild((child) => visit(child));
   }
   const importedBindings = new Map<Symbol, Symbol>();
   // Compiler aliases are immutable; prepared binding overrides are applied separately.
@@ -1102,7 +1159,7 @@ export function inspectPersonalCredentialWriters(
       expression.expression.kind === ts.SyntaxKind.ImportKeyword
     ) {
       const specifier = expression.arguments[0];
-      return specifier && resolveSymbol(checker.getSymbolAtLocation(specifier));
+      return specifier && resolveSymbol(symbolAt(specifier));
     }
     if (ts.isPropertyAccessExpression(expression) || ts.isElementAccessExpression(expression)) {
       const base = accessSymbol(expression.expression);
@@ -1119,11 +1176,11 @@ export function inspectPersonalCredentialWriters(
         );
       }
     }
-    return resolveSymbol(checker.getSymbolAtLocation(expression));
+    return resolveSymbol(symbolAt(expression));
   };
   const bindModule = (binding: ts.BindingName, module: Symbol): boolean => {
     if (ts.isIdentifier(binding)) {
-      const local = checker.getSymbolAtLocation(binding);
+      const local = symbolAt(binding);
       if (local) {
         importedBindings.set(local, module);
         bindingNames.push(binding);
@@ -1194,8 +1251,14 @@ export function inspectPersonalCredentialWriters(
       }
     }
   };
-  for (const { source } of sources) {
+  // Every bound import spells `import` inside its declaration or `.then` call.
+  const importKeyword = /\bimport\b/g;
+  for (const { source, text } of sources) {
+    const descend = containsTrigger(text, importKeyword);
     const visit = (node: ts.Node) => {
+      if (ts.isTypeNode(node)) {
+        return;
+      }
       if (ts.isVariableDeclaration(node) && node.initializer) {
         bindImports(node.initializer, node.name);
       }
@@ -1213,12 +1276,14 @@ export function inspectPersonalCredentialWriters(
           bindImports(node.expression.expression, callback.parameters[0].name);
         }
       }
-      node.forEachChild(visit);
+      if (descend(node)) {
+        node.forEachChild(visit);
+      }
     };
     source.forEachChild(visit);
   }
   // Resolve namespace candidates after every dynamic binding has its prepared target.
-  const bindingSymbols = bindingNames.length ? checker.getSymbolAtLocation(bindingNames) : [];
+  const bindingSymbols = symbolsAt(bindingNames);
   for (const [index, binding] of bindingNames.entries()) {
     if (targets(bindingSymbols[index]).length) {
       names.add(binding.text);
@@ -1254,13 +1319,33 @@ export function inspectPersonalCredentialWriters(
   const sinkCounts = new Map<string, number>();
   const rawSinkCounts = new Map<string, number>();
   const edgeCounts = new Map<string, number>();
-  for (const { file, source } of sources) {
+  const queryWriters = new Set(["insertInto", "replaceInto", "updateTable", "deleteFrom"]);
+  // Every inspected node spells a candidate name, one of these tokens, or the SQL verb that
+  // starts a raw authority-table write.
+  const isSinkToken = (token: string) =>
+    names.has(token) ||
+    queryWriters.has(token) ||
+    token === "type" ||
+    token === "import" ||
+    token === "export" ||
+    /^(?:insert|replace|update|delete)$/i.test(token);
+  let tokens = identifierTokens(names);
+  let tokenNames = names.size;
+  for (const { file, source, text } of sources) {
+    // Reference resolution below can add names; later files must spell those too.
+    if (names.size !== tokenNames) {
+      tokens = identifierTokens(names);
+      tokenNames = names.size;
+    }
+    const descend = containsTrigger(text, tokens, isSinkToken);
     const fail = (node: ts.Node, reason: string) => {
       violations.push(
         `${file}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}: ${reason}`,
       );
     };
     const references: ts.Node[] = [];
+    const commandNodes: (readonly [ts.Node, ts.Expression])[] = [];
+    const commandExpressions: ts.Expression[] = [];
     const visit = (node: ts.Node) => {
       if (
         ts.isTypeNode(node) ||
@@ -1276,35 +1361,22 @@ export function inspectPersonalCredentialWriters(
         node.name.text === "type"
       ) {
         const initializer = ts.isPropertyAssignment(node) ? node.initializer : node.name;
-        // Literal command values are already exact; only expressions need semantic resolution.
-        const type = ts.isStringLiteralLikeNode(initializer)
-          ? undefined
-          : checker.getTypeAtLocation(initializer);
-        const commands = ts.isStringLiteralLikeNode(initializer)
-          ? [initializer.text]
-          : (type?.isUnionType() ? type.getTypes() : type ? [type] : [])
-              .filter((value) => value.isStringLiteralType())
-              .map((value) => value.value);
-        for (const command of commands) {
-          const owner = credentialCommandOwners.get(command);
-          if (owner && key(file, operation(node)) !== owner) {
-            fail(node, `${command} credential writes require the host publication adapter`);
-          }
+        commandNodes.push([node, initializer]);
+        if (!ts.isStringLiteralLikeNode(initializer)) {
+          commandExpressions.push(initializer);
         }
       }
       if (
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
-        ["insertInto", "replaceInto", "updateTable", "deleteFrom"].includes(
-          node.expression.name.text,
-        )
+        queryWriters.has(node.expression.name.text)
       ) {
         let table = node.arguments[0];
         const seen = new Set<ts.Node>();
         while (table && !seen.has(table)) {
           seen.add(table);
           if (ts.isIdentifier(table)) {
-            const declaration = checker.getSymbolAtLocation(table)?.valueDeclaration?.resolve();
+            const declaration = symbolAt(table)?.valueDeclaration?.resolve();
             if (declaration && ts.isVariableDeclaration(declaration)) {
               const loop = declaration.parent.parent;
               table =
@@ -1412,17 +1484,49 @@ export function inspectPersonalCredentialWriters(
       ) {
         references.push(node);
       }
-      node.forEachChild(visit);
+      if (descend(node)) {
+        node.forEachChild(visit);
+      }
     };
     source.forEachChild(visit);
-    const symbols = references.length ? checker.getSymbolAtLocation(references) : [];
-    for (const [index, node] of references.entries()) {
+    // Literal commands need no compiler query; resolve every expression in the
+    // same immutable file together instead of one native round trip per field.
+    const commandTypes = commandExpressions.length
+      ? checker.getTypeAtLocation(commandExpressions)
+      : [];
+    let commandTypeIndex = 0;
+    for (const [node, initializer] of commandNodes) {
+      const type = ts.isStringLiteralLikeNode(initializer)
+        ? undefined
+        : commandTypes[commandTypeIndex++];
+      const commands = ts.isStringLiteralLikeNode(initializer)
+        ? [initializer.text]
+        : (type?.isUnionType() ? type.getTypes() : type ? [type] : [])
+            .filter((value) => value.isStringLiteralType())
+            .map((value) => value.value);
+      for (const command of commands) {
+        const owner = credentialCommandOwners.get(command);
+        if (owner && key(file, operation(node)) !== owner) {
+          fail(node, `${command} credential writes require the host publication adapter`);
+        }
+      }
+    }
+    // Access and shorthand references have their own resolution paths below.
+    const directReferences = references.filter(
+      (node) =>
+        !ts.isShorthandPropertyAssignment(node.parent) &&
+        !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) &&
+        !(ts.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node),
+    );
+    const symbols = symbolsAt(directReferences);
+    let symbolIndex = 0;
+    for (const node of references) {
       const symbol = ts.isShorthandPropertyAssignment(node.parent)
         ? checker.getShorthandAssignmentValueSymbol(node.parent)
         : (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) ||
             (ts.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node)
           ? accessSymbol(node.parent)
-          : symbols[index];
+          : symbols[symbolIndex++];
       if (
         ts.isStringLiteral(node) &&
         ts.isCallExpression(node.parent) &&

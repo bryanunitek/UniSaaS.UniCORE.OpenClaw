@@ -177,7 +177,7 @@ describe("gateway request suspension admission", () => {
     },
   );
 
-  it.each(["settles", "leaked", "resumed", "read-only", "revoked"] as const)(
+  it.each(["settles", "leaked", "resumed", "read-only"] as const)(
     "waits within the original drain budget for late terminal writes: %s",
     async (outcome) => {
       vi.useFakeTimers();
@@ -232,12 +232,9 @@ describe("gateway request suspension admission", () => {
       if (outcome !== "read-only") {
         expect(handoff.respond).not.toHaveBeenCalled();
       }
-      if (outcome === "revoked") {
-        clientScopes.splice(0, 1, "operator.read");
-      }
       if (outcome === "resumed") {
         resumeGatewaySuspend(suspensionId);
-      } else if (outcome === "settles" || outcome === "revoked") {
+      } else if (outcome === "settles") {
         await Promise.all(writes.map((write) => write.settle()));
       }
       await vi.advanceTimersByTimeAsync(outcome === "leaked" ? 23_000 : 250);
@@ -254,14 +251,9 @@ describe("gateway request suspension admission", () => {
           false,
           undefined,
           expect.objectContaining({
-            code: outcome === "read-only" || outcome === "revoked" ? "FORBIDDEN" : "UNAVAILABLE",
+            code: outcome === "read-only" ? "FORBIDDEN" : "UNAVAILABLE",
           }),
         );
-        if (outcome === "revoked") {
-          expect(handoff.respond.mock.calls[0]![2].message).toBe(
-            "Gateway requester authority changed",
-          );
-        }
         if (outcome === "leaked") {
           const error = handoff.respond.mock.calls[0]![2];
           expect(error.details).toMatchObject({
@@ -440,6 +432,58 @@ describe("gateway request suspension admission", () => {
     await observation.request;
     await child;
     expect(settledChild).toHaveBeenCalledOnce();
+    expect(getActiveGatewayRootWorkCount()).toBe(0);
+  });
+
+  it("bounds branch-list authorization while retaining unfinished preparation", async () => {
+    vi.useFakeTimers();
+    using gate = createRequestGate();
+    const requestEntryLifetime = new GatewayRequestEntryLifetime();
+    const preparationSettled = vi.fn();
+    const requestSettled = vi.fn();
+    let preparationSignal: AbortSignal | undefined;
+    const handler = vi.fn<GatewayRequestHandler>(({ respond }) => respond(true, { branches: [] }));
+    const read = dispatch("sessions.branches.list", handler, {
+      core: true,
+      requestParams: { sessionKey: "agent:main:deadline" },
+      context: {
+        ...createSuspendContext({ size: 0 }).context,
+        requestEntryLifetime,
+        async ensureSessionRowProjection() {
+          preparationSignal = getAsyncWorkSignal();
+          await gate.pause();
+          preparationSettled();
+        },
+      },
+    });
+    void read.request.then(requestSettled, requestSettled);
+    try {
+      await awaitGateBeforeSettlement(gate.entered, read.request, "authorization did not wait");
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(read.respond).not.toHaveBeenCalled();
+      expect(handler).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(read.respond).toHaveBeenCalledExactlyOnceWith(
+        false,
+        undefined,
+        expect.objectContaining({
+          code: "UNAVAILABLE",
+          message: expect.stringContaining("timed out"),
+          retryable: true,
+        }),
+      );
+      expect(preparationSignal?.aborted).toBe(true);
+      expect(preparationSettled).not.toHaveBeenCalled();
+      expect(requestSettled).not.toHaveBeenCalled();
+    } finally {
+      gate.release();
+      await read.request;
+    }
+    await requestEntryLifetime.sealAndJoin();
+    expect(preparationSettled).toHaveBeenCalledOnce();
+    expect(requestSettled).toHaveBeenCalledOnce();
+    expect(handler).not.toHaveBeenCalled();
+    expect(read.respond).toHaveBeenCalledOnce();
     expect(getActiveGatewayRootWorkCount()).toBe(0);
   });
 

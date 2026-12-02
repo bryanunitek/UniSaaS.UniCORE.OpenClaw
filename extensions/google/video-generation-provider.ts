@@ -42,6 +42,26 @@ const GOOGLE_VIDEO_OPERATION_RESPONSE_MAX_BYTES = 16 * 1024 * 1024;
 const GOOGLE_VIDEO_EMPTY_RESULT_MESSAGE =
   "Google video generation response missing generated videos";
 
+function exceedsGoogleVideoByteLimit(base64: string, maxBytes: number): boolean {
+  if (estimateBase64DecodedBytes(base64) <= maxBytes) {
+    return false;
+  }
+  // ProtoJSON permits whitespace and omitted padding. Count without allocating
+  // before canonicalization; the existing validator still rejects malformed data.
+  let dataLength = 0;
+  for (let index = 0; index < base64.length; index += 1) {
+    const code = base64.charCodeAt(index);
+    if (code <= 0x20 || code === 0x3d) {
+      continue;
+    }
+    dataLength += 1;
+    if (Math.floor((dataLength * 3) / 4) > maxBytes) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function resolveGoogleVideoRestBaseUrl(configuredBaseUrl?: string): string {
   const { baseUrl, apiVersion } = resolveGoogleGenerativeAiSdkHttpOptions(configuredBaseUrl);
   return `${baseUrl ?? "https://generativelanguage.googleapis.com"}${apiVersion ? `/${apiVersion}` : ""}`;
@@ -62,39 +82,6 @@ function parseVideoSize(size: string | undefined): { width: number; height: numb
     return undefined;
   }
   return { width, height };
-}
-
-function resolveAspectRatio(params: {
-  aspectRatio?: string;
-  size?: string;
-}): "16:9" | "9:16" | undefined {
-  const direct = normalizeOptionalString(params.aspectRatio);
-  if (direct === "16:9" || direct === "9:16") {
-    return direct;
-  }
-  const parsedSize = parseVideoSize(params.size);
-  if (!parsedSize) {
-    return undefined;
-  }
-  return parsedSize.width >= parsedSize.height ? "16:9" : "9:16";
-}
-
-function resolveResolution(params: {
-  resolution?: string;
-  size?: string;
-}): "720p" | "1080p" | undefined {
-  if (params.resolution === "720P") {
-    return "720p";
-  }
-  if (params.resolution === "1080P") {
-    return "1080p";
-  }
-  const parsedSize = parseVideoSize(params.size);
-  if (!parsedSize) {
-    return undefined;
-  }
-  const maxEdge = Math.max(parsedSize.width, parsedSize.height);
-  return maxEdge >= 1920 ? "1080p" : maxEdge >= 1280 ? "720p" : undefined;
 }
 
 function resolveGoogleGeneratedVideoFileDownloadUrl(params: {
@@ -256,8 +243,21 @@ export const googleVideoGenerationProvider: VideoGenerationProvider = {
       supportedDurationSeconds: GOOGLE_VIDEO_ALLOWED_DURATION_SECONDS,
     });
     const model = normalizeOptionalString(req.model) || DEFAULT_GOOGLE_VIDEO_MODEL;
-    const aspectRatio = resolveAspectRatio({ aspectRatio: req.aspectRatio, size: req.size });
-    const resolution = resolveResolution({ resolution: req.resolution, size: req.size });
+    const requestedAspectRatio = normalizeOptionalString(req.aspectRatio);
+    const directAspectRatio =
+      requestedAspectRatio === "16:9" || requestedAspectRatio === "9:16"
+        ? requestedAspectRatio
+        : undefined;
+    const directResolution =
+      req.resolution === "720P" ? "720p" : req.resolution === "1080P" ? "1080p" : undefined;
+    const parsedSize = directAspectRatio && directResolution ? undefined : parseVideoSize(req.size);
+    const aspectRatio =
+      directAspectRatio ??
+      (parsedSize ? (parsedSize.width >= parsedSize.height ? "16:9" : "9:16") : undefined);
+    const maxEdge =
+      parsedSize && !directResolution ? Math.max(parsedSize.width, parsedSize.height) : 0;
+    const resolution =
+      directResolution ?? (maxEdge >= 1920 ? "1080p" : maxEdge >= 1280 ? "720p" : undefined);
     const hasReferenceInputs =
       (req.inputImages?.length ?? 0) > 0 || (req.inputVideos?.length ?? 0) > 0;
     const deadline = createProviderOperationDeadline({
@@ -390,7 +390,7 @@ export const googleVideoGenerationProvider: VideoGenerationProvider = {
           | { videoBytes?: string; uri?: string; mimeType?: string }
           | undefined;
         if (inline?.videoBytes) {
-          if (estimateBase64DecodedBytes(inline.videoBytes) > maxVideoBytes) {
+          if (exceedsGoogleVideoByteLimit(inline.videoBytes, maxVideoBytes)) {
             throw new Error(`Google generated video download exceeds ${maxVideoBytes} bytes`);
           }
           const canonicalVideo = canonicalizeGoogleProviderBase64(inline.videoBytes);

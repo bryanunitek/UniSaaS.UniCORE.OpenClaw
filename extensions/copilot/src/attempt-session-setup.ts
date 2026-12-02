@@ -4,16 +4,16 @@ import {
   buildCredentialSafetyPrompt,
   buildDelegationGuidanceSection,
   buildHarnessVisibleReplyGuidance,
-  buildSkillWorkshopPromptSection,
+  listToolPromptGuidance,
   resolveAgentHarnessBeforePromptBuildResult,
   resolveMainSessionDelegationMode,
   runAgentHarnessLlmInputHook,
-  SKILL_WORKSHOP_TOOL_NAME,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
 import {
   normalizeUniqueStringEntries,
   readNonEmptyStringPreservingWhitespace as readNonEmptyString,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { raceWithTimeout } from "openclaw/plugin-sdk/time-runtime";
 import { readResolvedAttemptPath, type resolvePoolAcquire } from "./attempt-config.js";
 import { isRawCopilotModelRun } from "./attempt-mode.js";
 import {
@@ -22,8 +22,11 @@ import {
   COPILOT_SETTLED_FINALIZATION_SYSTEM_MESSAGE,
 } from "./attempt-types.js";
 import type { AttemptParamsLike, CopilotAgentEndHookParams, ModelRef } from "./attempt-types.js";
+import type { SessionLike } from "./event-bridge.js";
 import { createHooksBridge } from "./hooks-bridge.js";
+import { resolveCopilotSessionModel } from "./model-selection.js";
 import { createPermissionBridge, rejectAllPolicy } from "./permission-bridge.js";
+import { createPromptError } from "./prompt-error.js";
 import type { ResolvedCopilotProvider } from "./provider-bridge.js";
 import { createCopilotIsolatedSessionRestrictions } from "./session-restrictions.js";
 import { shouldForceCopilotMessageTool, type createCopilotToolBridge } from "./tool-bridge.js";
@@ -32,6 +35,36 @@ import { loadCopilotWorkspaceInstructions } from "./workspace-bootstrap.js";
 
 const COPILOT_HARNESS_IDENTITY =
   "You are a personal agent running inside OpenClaw. Your available OpenClaw capabilities are policy-filtered for this turn; use only the exact tools exposed to you.";
+
+export function requireCopilotSdkSessionId(session: SessionLike, resumeId?: string): string {
+  const id = readNonEmptyString(session.sessionId) ?? readNonEmptyString(session.id) ?? resumeId;
+  if (!id) {
+    throw createPromptError(
+      "transcript_persistence_failed",
+      "[copilot-attempt] saved transcript persistence requires the Copilot SDK session id",
+    );
+  }
+  return id;
+}
+
+export async function disableCopilotFinalizationRemoteExport(
+  session: SessionLike,
+  timeoutMs: number,
+  signal?: AbortSignal,
+) {
+  const remote = session.rpc?.remote;
+  if (!remote) {
+    throw new Error("[copilot] SDK cannot disable remote export for finalization");
+  }
+  await raceWithTimeout(
+    () => remote.disable(),
+    timeoutMs,
+    () => {
+      throw new Error("[copilot] timed out disabling remote export for finalization");
+    },
+    { signal },
+  );
+}
 
 export async function createCopilotSessionSetup(params: {
   attempt: AttemptParamsLike;
@@ -127,9 +160,7 @@ export async function createCopilotSessionSetup(params: {
           const sections = [
             COPILOT_HARNESS_IDENTITY,
             promptPolicyResult.toolSchemaDirectoryPrompt,
-            callableTools.has(SKILL_WORKSHOP_TOOL_NAME)
-              ? buildSkillWorkshopPromptSection().join("\n")
-              : undefined,
+            listToolPromptGuidance(callableTools).join("\n\n"),
             delegationGuidance,
             buildHarnessVisibleReplyGuidance({
               sourceReplyDeliveryMode: input.sourceReplyDeliveryMode,
@@ -224,7 +255,7 @@ export async function createCopilotSessionSetup(params: {
       availableTools.push(...COPILOT_ASK_USER_AVAILABLE_TOOLS);
     }
     return {
-      model: modelRef.id,
+      ...resolveCopilotSessionModel(modelRef, attemptInput),
       onPermissionRequest: createPermissionBridge(permissionPolicy),
       ...(onUserInputRequest ? { onUserInputRequest } : {}),
       ...(provider.provider ? { provider: provider.provider } : {}),

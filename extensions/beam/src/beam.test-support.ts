@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import type { GatewayRequestAuthorityV1 } from "openclaw/plugin-sdk/gateway-request-authority";
 import type { OpenClawPluginServiceContextV2 } from "openclaw/plugin-sdk/plugin-entry";
 import type { PluginRuntime } from "openclaw/plugin-sdk/plugin-runtime";
 import {
@@ -13,7 +14,7 @@ import type {
 } from "openclaw/plugin-sdk/session-catalog";
 import * as sessionCatalogRuntime from "openclaw/plugin-sdk/session-catalog-runtime";
 import { closeOpenClawStateDatabaseAsync } from "openclaw/plugin-sdk/sqlite-runtime-testing";
-import { useAutoCleanupTempDirTracker } from "openclaw/plugin-sdk/test-env";
+import { createOpenClawTestState } from "openclaw/plugin-sdk/test-state";
 import { afterEach, assert, vi } from "vitest";
 import { createBeamRequestHandler } from "./http.js";
 import { createBeamMirrorRunner } from "./mirror.js";
@@ -25,15 +26,25 @@ import {
   type BeamUpload,
 } from "./types.js";
 
-const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 afterEach(() => vi.restoreAllMocks());
+export function beamTestAuthority(
+  overrides: Partial<GatewayRequestAuthorityV1> = {},
+): GatewayRequestAuthorityV1 {
+  return {
+    clientIp: "127.0.0.1",
+    scopes: ["operator.write"],
+    assertCurrent() {},
+    async revalidate() {},
+    ...overrides,
+  };
+}
 export function beamTestHandler(
   store: BeamStore,
   options: Partial<Parameters<typeof createBeamRequestHandler>[0]> = {},
   failureStatus = 500,
 ) {
   const handler = createBeamRequestHandler({
-    resolveClient: () => ({ clientIp: "127.0.0.1", scopes: ["operator.write"] }),
+    resolveAuthority: beamTestAuthority,
     resolveControlUiBasePath: () => undefined,
     ...options,
     store,
@@ -48,27 +59,38 @@ export function beamTestHandler(
   };
 }
 
-export function persistentBeamTestStore(pluginId = "beam") {
+export async function persistentBeamTestStore() {
   resetPluginStateStoreForTests();
+  const state = await createOpenClawTestState({ label: "beam-store" });
+  const env = state.env;
   const keyedStore = createPluginStateKeyedStoreV2ForTests<BeamStoredSession>(
-    pluginId,
+    "beam",
     {
       namespace: "sessions",
       maxEntries: BEAM_MAX_SESSIONS,
       overflowPolicy: "evict-oldest",
       defaultTtlMs: BEAM_RETENTION_MS,
-      env: { OPENCLAW_STATE_DIR: tempDirs.make("beam-store-") },
+      env,
     },
     { assertCurrent() {} },
   );
+  const handoffStore = createPluginStateKeyedStoreV2ForTests<BeamStoredSession>(
+    "beam",
+    { namespace: "handoffs", retention: "retained", env },
+    { assertCurrent() {} },
+  );
   const store = createBeamStore({
-    state: { openKeyedStoreV2: () => keyedStore },
+    state: {
+      openKeyedStoreV2: ({ namespace }: { namespace: string }) =>
+        namespace === "handoffs" ? handoffStore : keyedStore,
+    },
   } as unknown as PluginRuntime);
   const close = async () => {
     await closeOpenClawStateDatabaseAsync();
     resetPluginStateStoreForTests();
+    await state.cleanup();
   };
-  return { keyedStore, store, close };
+  return { keyedStore, handoffStore, store, close };
 }
 
 export const beamTestNow = Date.parse("2026-07-27T12:00:00.000Z");
@@ -94,6 +116,8 @@ export function beamTestBarrier() {
 
 export type BeamTestSession = {
   threadId: string;
+  sourceHomeId?: string;
+  exportPolicy?: SessionCatalogHost["sessions"][number]["exportPolicy"] | null;
   name?: string;
   modelProvider?: string;
   recencyAt: number;
@@ -121,8 +145,9 @@ export function createBeamTestCatalog(
     items?: SessionCatalogTranscriptItem[] | ((threadId: string) => SessionCatalogTranscriptItem[]);
     hostCursor?: string;
     hostKind?: SessionCatalogHost["kind"];
+    hostId?: string;
     onList?: () => unknown;
-    onRead?: (threadId: string) => unknown;
+    onRead?: (threadId: string, sourceHomeId?: string, agentId?: string) => unknown;
     processHomeFallbackAllowed?: boolean;
   } = {},
 ): sessionCatalogRuntime.ActiveSessionCatalog {
@@ -137,13 +162,22 @@ export function createBeamTestCatalog(
       const sessions = typeof params.sessions === "function" ? params.sessions() : params.sessions;
       return [
         {
-          hostId: "gateway:local",
+          hostId: params.hostId ?? "gateway:local",
           label: "Local",
           kind: params.hostKind ?? "gateway",
           connected: true,
           ...(params.hostCursor ? { nextCursor: params.hostCursor } : {}),
           sessions: (sessions ?? [{ threadId: "t1", recencyAt: beamTestNow }]).map((session) => ({
             threadId: session.threadId,
+            sourceHomeId: session.sourceHomeId,
+            exportPolicy:
+              session.exportPolicy === null
+                ? undefined
+                : (session.exportPolicy ?? {
+                    origin: "native-local",
+                    automatic: true,
+                    stableHostThreadIdentity: true,
+                  }),
             name: session.name,
             modelProvider: session.modelProvider,
             recencyAt: session.recencyAt,
@@ -155,8 +189,8 @@ export function createBeamTestCatalog(
         },
       ];
     },
-    read: async ({ hostId, threadId }) => {
-      await params.onRead?.(threadId);
+    read: async ({ hostId, threadId, sourceHomeId, agentId }) => {
+      await params.onRead?.(threadId, sourceHomeId, agentId);
       const items = typeof params.items === "function" ? params.items(threadId) : params.items;
       return {
         hostId,

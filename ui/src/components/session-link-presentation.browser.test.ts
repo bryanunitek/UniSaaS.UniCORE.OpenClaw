@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { userEvent } from "vitest/browser";
+import sessionMaskUrl from "../assets/markdown-masks/session.svg?no-inline";
 import "../styles/base.css";
 import "../styles/chat/text.css";
 import "../styles/sidebar-markdown.css";
@@ -31,11 +32,11 @@ afterEach(() => {
 });
 
 it.each([
-  ["chat-text", "inline-grid"],
-  ["sidebar-markdown", "inline-grid"],
-  ["chat-reply-attribution", "grid"],
-  ["chat-reply-attribution chat-reply-attribution--forwarded", "grid"],
-])("styles links and preserves keyboard focus in %s", async (className, display) => {
+  "chat-text",
+  "sidebar-markdown",
+  "chat-reply-attribution",
+  "chat-reply-attribution chat-reply-attribution--forwarded",
+])("styles links and preserves keyboard focus in %s", async (className) => {
   const host = createHost(className);
   host.innerHTML =
     '<a class="markdown-session-link" href="/chat/main/raw">agent:main:raw</a>' +
@@ -51,7 +52,6 @@ it.each([
     const titled = host.querySelector(".markdown-session-link--titled")!;
     expect(getComputedStyle(titled)).toMatchObject({
       color: getComputedStyle(host.querySelector("a")!).color,
-      display,
     });
     expect(getComputedStyle(titled.firstElementChild!).textOverflow).toBe("ellipsis");
     await userEvent.click(start);
@@ -68,7 +68,7 @@ it.each([
   }
 });
 
-it.each(["light", "dark"] as const)("aligns and truncates resolved titles in %s", (theme) => {
+it.each(["light", "dark"] as const)("aligns and truncates resolved titles in %s", async (theme) => {
   setTheme(theme);
   const host = createHost("chat-text");
   host.innerHTML = `<p>Open <a class="markdown-session-link markdown-session-link--titled" href="/chat/main/research"><span class="session-label">${title}</span></a> or <a class="markdown-session-link" href="/chat/main/unknown">an untitled session</a>.</p>`;
@@ -93,9 +93,12 @@ it.each(["light", "dark"] as const)("aligns and truncates resolved titles in %s"
   expect(color).toBe(getComputedStyle(untitled).color);
   expect(getComputedStyle(link, "::before")).toMatchObject({
     backgroundColor: color,
-    maskImage: expect.stringContaining("data:image/svg+xml"),
+    maskImage: `url("${new URL(sessionMaskUrl, location.href).href}")`,
     animationName: "none",
   });
+  const response = await fetch(sessionMaskUrl);
+  expect(response.ok).toBe(true);
+  expect(response.headers.get("content-type")).toContain("image/svg+xml");
   outer.remove();
   inner.remove();
   expect(link.textContent).toBe(title);

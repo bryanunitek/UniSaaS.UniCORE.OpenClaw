@@ -22,7 +22,8 @@ const { createOpenClawCodingToolsAsyncMock, logWarnMock, makeBootstrapWarnMock }
 );
 
 // mock-isolation: Fix channel prompt facts without loading live channel plugin state.
-vi.mock("../../agents/runtime-capabilities.js", () => ({
+vi.mock("../../agents/runtime-capabilities.js", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   resolveRuntimeChannelPromptContext: vi.fn<typeof resolveRuntimeChannelPromptContext>(() => ({
     runtimeChannel: "telegram",
     runtimeCapabilities: ["voice"],
@@ -32,7 +33,10 @@ vi.mock("../../agents/runtime-capabilities.js", () => ({
 }));
 
 // mock-isolation: Keep shell discovery independent of the host running the prompt fixture.
-vi.mock("../../agents/shell-utils.js", () => ({ detectRuntimeShell: vi.fn(() => "zsh") }));
+vi.mock("../../agents/shell-utils.js", () => ({
+  detectRuntimeShell: vi.fn(() => "zsh"),
+  resolveRuntimeShell: vi.fn(async () => "zsh"),
+}));
 
 // mock-isolation: Use a fixed machine label without reading host identity.
 vi.mock("../../infra/machine-name.js", () => ({
@@ -90,6 +94,7 @@ vi.mock("../../agents/model-selection.js", () => ({
 
 // mock-isolation: Keep host discovery outside command prompt fixtures.
 vi.mock("../../agents/system-prompt-params.js", () => ({
+  resolveSystemPromptRepoRoot: async () => undefined,
   buildSystemPromptParams: vi.fn(() => ({
     runtimeInfo: { host: "unknown", os: "unknown", arch: "unknown", node: process.version },
   })),
@@ -104,10 +109,9 @@ vi.mock("../../agents/agent-tools.async.js", () => ({
   createOpenClawCodingToolsAsync: createOpenClawCodingToolsAsyncMock,
 }));
 
-vi.mock("../../tts/tts-settings.js", () => ({
-  buildTtsSystemPromptHint: vi.fn(() => undefined),
-  resolveModelOverridePolicy: vi.fn(),
-  setTtsMachinePrefsPathResolver: vi.fn(),
+vi.mock("../../tts/tts-settings.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../tts/tts-settings.js")>()),
+  buildTtsSystemPromptHintAsync: vi.fn(async () => undefined),
 }));
 
 function makeParams(overrides: Partial<HandleCommandsParams> = {}): HandleCommandsParams {

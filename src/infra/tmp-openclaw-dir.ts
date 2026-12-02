@@ -21,6 +21,8 @@ export type ResolvePreferredOpenClawTmpDirOptions = {
   mkdirSync?: (path: string, opts: { recursive: boolean; mode?: number }) => void;
   platform?: NodeJS.Platform;
   preferredDir?: string;
+  /** Captured state fallback for filesystem work dispatched to another isolate. */
+  stateDir?: string;
   /** Coordination addresses must stay shared across profiles and updater versions. */
   purpose?: "workspace" | "coordination";
   tmpdir?: () => string;
@@ -68,13 +70,18 @@ function assertSafeTempAncestors(
   const fs = process.getBuiltinModule("fs");
   const lstat = options.lstatSync ?? fs.lstatSync;
   // Supplied filesystem observations may describe virtual paths rather than host paths.
-  const canonicalRoot = options.lstatSync ? path.resolve(root) : fs.realpathSync.native(root);
+  const canonicalRoot =
+    options.lstatSync && options.lstatSync !== fs.lstatSync
+      ? path.resolve(root)
+      : fs.realpathSync.native(root);
   for (let directory = path.dirname(canonicalRoot); ; directory = path.dirname(directory)) {
     const stat = lstat(directory);
     if (stat.mode !== undefined && (stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0) {
-      const quoted = `'${directory.replaceAll("'", "'\\''")}'`;
+      const home = process.env.HOME;
+      const isHome = home && directory === (home.replace(/\/+$/, "") || "/");
+      const quoted = isHome ? '"$HOME"' : `'${directory.replaceAll("'", "'\\''")}'`;
       throw new Error(
-        `Temp workspace ancestor ${JSON.stringify(directory)} is group/world writable without sticky protection; have its owner run chmod +t ${quoted} for a shared temp directory or chmod go-w ${quoted} for a private ancestor.`,
+        `Directory ${isHome ? "$HOME" : JSON.stringify(directory)} is writable by group or others and has no sticky bit. Have its owner run chmod go-w ${quoted} for a private directory or chmod +t ${quoted} for a shared temp directory.`,
       );
     }
     if (path.dirname(directory) === directory) {
@@ -107,7 +114,7 @@ export function resolvePreferredOpenClawTmpDir(
   } catch (error) {
     rejected = error;
   }
-  const stateDir = resolveStateDir();
+  const stateDir = options.stateDir ?? resolveStateDir();
   try {
     const fallbackRoot = resolveRoot({
       ...rootOptions,
@@ -120,9 +127,41 @@ export function resolvePreferredOpenClawTmpDir(
     );
     return fallbackRoot;
   } catch (error) {
+    if (error instanceof Error && rejected instanceof Error && error.message === rejected.message) {
+      throw error;
+    }
     throw new Error(
       `No safe OpenClaw temp root is available. Default root: ${String(rejected)} State fallback ${JSON.stringify(stateDir)}: ${String(error)}`,
       { cause: error },
     );
+  }
+}
+
+/** Inspect the same preferred/fallback roots without creating or repairing directories. */
+export function resolveExistingPreferredOpenClawTmpDir(
+  options: Pick<
+    ResolvePreferredOpenClawTmpDirOptions,
+    "preferredDir" | "tmpdir" | "platform" | "warn"
+  > = {},
+): string | undefined {
+  const fs = process.getBuiltinModule("fs");
+  const missing = new Error("No existing OpenClaw temp root.");
+  try {
+    // Supplying observations disables fs-safe's descriptor repair; creation is denied explicitly.
+    return resolvePreferredOpenClawTmpDir({
+      ...options,
+      accessSync: fs.accessSync,
+      lstatSync: fs.lstatSync,
+      mkdirSync: () => {
+        throw missing;
+      },
+    });
+  } catch (error) {
+    for (let cause = error; cause instanceof Error; cause = cause.cause) {
+      if (cause === missing) {
+        return undefined;
+      }
+    }
+    throw error;
   }
 }

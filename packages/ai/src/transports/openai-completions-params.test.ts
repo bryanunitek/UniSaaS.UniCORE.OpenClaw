@@ -196,6 +196,7 @@ describe("OpenAI completions output budgets", () => {
         { maxTokens: 0 },
       ),
       64_000,
+      "max_tokens",
     );
     expectBudget(
       request(
@@ -229,6 +230,7 @@ describe("OpenAI completions output budgets", () => {
         emptyContext("你好世界".repeat(1_000)),
       ),
       4_999,
+      "max_tokens",
     );
     expectBudget(
       request(proxy, undefined, {
@@ -625,6 +627,18 @@ const schema = objectSchema(
 );
 
 describe("OpenAI completions sampling and response format", () => {
+  it.each(["gpt-6.2-astra", "gpt-6.2-sol", "openai/gpt-6.2-sol"])(
+    "omits rejected sampling controls for %s at the provider-options boundary",
+    (id) => {
+      const model = makeCompletionsModel({ id });
+      for (const mode of ["direct", "managed"] as const) {
+        const params = requestMode(mode, model, { temperature: 0.7, topP: 0.8 });
+        expect(params).not.toHaveProperty("temperature");
+        expect(params).not.toHaveProperty("top_p");
+      }
+    },
+  );
+
   it.each([
     [
       { temperature: 0.4, topP: 0.9 },
@@ -809,11 +823,11 @@ describe("OpenAI completions compatibility and tools", () => {
             provider: "custom-mistral-host",
             baseUrl: "https://api.mistral.ai/v1",
           },
-          { maxTokens: 2048, reasoningEffort: "high" },
+          { maxTokens: 2048, reasoningEffort: "high", seed: 12345 },
           emptyContext(),
         ),
-        { max_tokens: 2048 },
-        ["max_completion_tokens", "store", "reasoning_effort"],
+        { max_tokens: 2048, random_seed: 12345 },
+        ["max_completion_tokens", "store", "reasoning_effort", "seed"],
       ],
       [
         request({ id: "glm-5", provider: "zai", baseUrl: "" }, undefined, toolContext()),
@@ -850,11 +864,8 @@ describe("OpenAI completions compatibility and tools", () => {
         { ...proxy, compat: { strictMessageKeys: true } },
         { ...historyContext(), tools: [] },
         [
-          {
-            role: "assistant",
-            content:
-              "[tool call id=call_1 name=lookup_weather] {}\n[tool result id=call_1 name=lookup_weather] sunny",
-          },
+          { role: "assistant", content: null },
+          { role: "tool", content: "sunny" },
         ],
       ],
     ];
@@ -929,20 +940,19 @@ describe("OpenAI completions compatibility and tools", () => {
     ).toThrow("no tools survived schema conversion");
   });
 
-  it("preserves history markers only for native requests with supported tools", () => {
-    const unsupported = { ...proxy, compat: { ...proxy.compat, supportsTools: false } };
-    const cases = [
-      [request(unsupported, undefined, { ...historyContext(), tools: [tool()] }), false],
-      [request(toolsNative, undefined, { ...historyContext(), tools: [brokenTool] }), true],
-      [request(proxy, undefined, historyContext()), false],
-    ] as const;
-    for (const [params, marker] of cases) {
-      if (marker) {
-        expect(params.tools).toEqual([]);
-      } else {
+  it.each(["direct", "managed"] as const)(
+    "never sends an empty tools array or an orphan tool choice in %s mode",
+    (mode) => {
+      const cases: [CompletionsModel, Context][] = [
+        [toolsNative, { ...historyContext(), tools: [brokenTool] }],
+        [toolsNative, historyContext()],
+        [proxy, historyContext()],
+      ];
+      for (const [model, context] of cases) {
+        const params = requestMode(mode, model, { toolChoice: "none" }, context);
         expect(params).not.toHaveProperty("tools");
         expect(params).not.toHaveProperty("tool_choice");
       }
-    }
-  });
+    },
+  );
 });

@@ -1,6 +1,7 @@
 import { withServer } from "openclaw/plugin-sdk/test-env";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  beamTestAuthority,
   beamTestNow,
   beamTestSessions as sessions,
   beamMirrorTestFixture,
@@ -72,7 +73,7 @@ describe("Beam terminal retry policy", () => {
 
   it("keeps receiver-retained retry state with independent clocks", async () => {
     const targetBeamId = beamMirrorId("claude", "gateway:local", "session-273");
-    const { store: receiverStore, close } = persistentBeamTestStore("beam-capacity");
+    const { store: receiverStore, close } = await persistentBeamTestStore();
     let phase: "build" | "final" = "build";
     let rejectedTargetWrites = 0;
     const store: BeamStore = {
@@ -92,7 +93,7 @@ describe("Beam terminal retry policy", () => {
     const handler = beamTestHandler(
       store,
       {
-        resolveClient: () => ({ clientIp: `test-${++requestNumber}`, scopes: ["operator.write"] }),
+        resolveAuthority: () => beamTestAuthority({ clientIp: `test-${++requestNumber}` }),
       },
       503,
     );

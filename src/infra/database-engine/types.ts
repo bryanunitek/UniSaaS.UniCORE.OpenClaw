@@ -1,9 +1,18 @@
 export type DatabaseEngineInput =
-  | Readonly<{ connection: string; schemaPrefix: string }>
+  | Readonly<{
+      connection: string;
+      schemaPrefix: string;
+      /** Host-owned credential source; child exec must not inherit its value. */
+      connectionEnvKey?: string;
+      /** Existing sealed stores only; the connection never admits writes or migration. */
+      readOnly?: true;
+      /** Opt-in: rollback captures keep their rows on the server instead of a SQLite image. */
+      serverRecoveryCaptures?: true;
+      /** database.postgres.ownership installation: Gateway state ownership is held in PostgreSQL. */
+      ownership?: "installation";
+    }>
   | undefined;
 export type DatabaseEngineId = "sqlite" | "postgres";
-
-/** Engine identity transported by snapshot workers without importing native openers. */
 export type BackupEngine =
   | { engine: "sqlite" }
   | { engine: "postgres"; storeId: string; namespace: string };

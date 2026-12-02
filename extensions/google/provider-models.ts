@@ -29,6 +29,7 @@ const GEMINI_4_TEMPLATE_IDS = ["gemini-4-argon"] as const;
 const GOOGLE_PROVIDER_PREFIX = "google/";
 const GOOGLE_NON_TEXT_MODEL_ID_MARKERS = [
   "-image",
+  "nano-banana",
   "-tts",
   "-live",
   "-embedding",
@@ -65,11 +66,13 @@ export function isGoogleTextGenerationModelId(id: string): boolean {
   return GOOGLE_FORWARD_COMPAT_CASES.some((entry) => entry.match(lower));
 }
 
-export function isGoogleFlashTextModelId(id: string): boolean {
+/**
+ * Gemini text models (not Gemma, tuned, image, speech, Live, or embedding models):
+ * on AI Studio they default to Interactions and accept native video.
+ */
+export function isGoogleGeminiTextModelId(id: string): boolean {
   const lower = normalizeOptionalLowercaseString(googleFamilyModelId(id)) ?? "";
-  return (
-    isGoogleTextGenerationModelId(lower) && /^gemini-(?:\d+(?:\.\d+)?-)?flash(?:-|$)/.test(lower)
-  );
+  return lower.startsWith("gemini-") && isGoogleTextGenerationModelId(lower);
 }
 
 export function resolveGoogleModelApi(params: {
@@ -100,14 +103,9 @@ export function resolveGoogleModelApi(params: {
     return params.api;
   }
   const baseUrl = model?.baseUrl ?? params.providerConfig?.baseUrl ?? params.baseUrl;
-  return isOfficialGoogleAiStudioBaseUrl(baseUrl) && isGoogleFlashTextModelId(params.modelId)
+  return isOfficialGoogleAiStudioBaseUrl(baseUrl) && isGoogleGeminiTextModelId(params.modelId)
     ? "google-interactions"
     : "google-generative-ai";
-}
-
-export function isGoogleNativeVideoModelId(id: string): boolean {
-  const normalized = normalizeOptionalLowercaseString(googleFamilyModelId(id)) ?? "";
-  return normalized.startsWith("gemini-") && isGoogleTextGenerationModelId(normalized);
 }
 
 type GoogleForwardCompatFamily = readonly [
@@ -230,12 +228,34 @@ export function resolveGoogleStaticModelId(
   return familyCase?.family[0].find((templateId) => staticIds.has(templateId));
 }
 
+const GOOGLE_THINKING_LEVEL_SUFFIX_RE = /^(gemini-.+)-(minimal|low|medium|high|xhigh)$/;
+
+/**
+ * Thinking level is a session setting, never part of a Google model id: Google publishes no
+ * `gemini-4-neon-medium`. Returns the base model and level a suffixed id was meant to select.
+ */
+export function splitGoogleThinkingLevelModelId(
+  modelId: string,
+): { baseModelId: string; thinkingLevel: string } | undefined {
+  const match = GOOGLE_THINKING_LEVEL_SUFFIX_RE.exec(
+    normalizeOptionalLowercaseString(googleFamilyModelId(modelId)) ?? "",
+  );
+  return match?.[1] && match[2] && isGoogleGeminiTextModelId(match[1])
+    ? { baseModelId: match[1], thinkingLevel: match[2] }
+    : undefined;
+}
+
 export function resolveGoogleGeminiForwardCompatModel(params: {
   providerId: string;
   ctx: ProviderResolveDynamicModelContext;
 }): ProviderRuntimeModel | undefined {
   const trimmed = normalizeGeminiProRequestId(params.ctx.modelId.trim());
   const lower = normalizeOptionalLowercaseString(googleFamilyModelId(trimmed)) ?? "";
+  // Google rejects a thinking-level suffix as an unknown model; fail locally with the
+  // unknown-model hint instead of sending it (Antigravity's own -low/-high ids are real).
+  if (params.providerId === "google" && splitGoogleThinkingLevelModelId(lower)) {
+    return undefined;
+  }
 
   return resolveFamilyForwardCompatModel({
     providerId: params.providerId,

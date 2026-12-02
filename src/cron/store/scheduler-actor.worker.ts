@@ -30,10 +30,12 @@ import { hasMissedCronSlotSinceLastRun, isRunnableJob } from "../service/timer-r
 import type { CronJob } from "../types.js";
 import { hasCanonicalCronDeliveryMode } from "./delivery-codec.js";
 import { loadedCronStoreFromRows, loadCronRows, updateCronRuntimeRow } from "./row-codec.js";
+import { waitsForCronRunSlot } from "./run-queue-slots.worker.js";
 import { requestAndDrainCronRunsInWorker } from "./run-queue.worker.js";
 import { readActiveCronRunReceiptsInDatabase } from "./run-receipt-read.js";
 import { listActiveCronRunReceiptJobIdsInDatabase } from "./run-receipt-store.js";
 import { createCronScheduledRunId } from "./run-request-id.js";
+import { loadCronRuntimeAuthorities } from "./runtime-authority-store.js";
 import { scheduleUnownedCronJobsInWorker } from "./runtime-maintenance.worker.js";
 import { createCronMutationLogger } from "./runtime-mutation.worker.js";
 import type {
@@ -153,6 +155,7 @@ export function settleCronStartupBatchInWorker(
         updateCronRuntimeRow(db, storeKey, job, previousEnabled);
         result.jobs.push(job);
       }
+      loadCronRuntimeAuthorities({ db, storeKey, jobs: result.jobs });
       deferSqlitePostCommitPublication(db, () => {
         actor.startupBatch = undefined;
       });
@@ -235,7 +238,10 @@ function armActor(
       !waitsForStartupBatch(actor, job) &&
       hasScheduledNextRunAtMs(job.state.nextRunAtMs)
     ) {
-      nextWakeAtMs = Math.min(nextWakeAtMs ?? Infinity, job.state.nextRunAtMs);
+      nextWakeAtMs = Math.min(
+        nextWakeAtMs ?? Infinity,
+        Math.max(job.state.nextRunAtMs, job.state.admissionDeferred?.retryAtMs ?? 0),
+      );
     }
   }
   if (!enabled) {
@@ -296,6 +302,8 @@ function boundedCatchup(
       for (const job of jobs.values()) {
         if (
           !isJobEnabled(job) ||
+          // Pending admission already owns its slot and retry deadline across restarts.
+          job.state.admissionDeferred !== undefined ||
           skipped.has(job.id) ||
           waitsForStartupBatch(actor, job) ||
           active.has(job.id) ||
@@ -400,6 +408,7 @@ function boundedCatchup(
       for (const notification of notifications) {
         notification.routing = { defaultAgentId: config.defaultAgentId };
       }
+      loadCronRuntimeAuthorities({ db, storeKey, jobs: changed });
       result.jobs.push(...changed);
       result.notifications.push(...notifications);
       for (const job of changed) {
@@ -544,7 +553,7 @@ export function runCronSchedulerInWorker(
       command.type !== "cron.schedulerRefresh" &&
       (owned.length > 0 ||
         (input.requests?.length ?? 0) > 0 ||
-        currentJobs().some((job) => job.state.queuedAtMs !== undefined))
+        currentJobs().some((job) => job.state.queuedAtMs !== undefined || waitsForCronRunSlot(job)))
     ) {
       currentJobs();
       for (const job of owned) {
@@ -572,6 +581,9 @@ export function runCronSchedulerInWorker(
           maxConcurrentRuns: DEFAULT_CRON_MAX_CONCURRENT_RUNS,
           schedulingPaused: input.paused,
           preparingAgentIds: snapshot.config.preparingAgentIds,
+          busyConversationJobIds: snapshot.config.busyConversationJobIds,
+          memoryAllowsExtraRun: snapshot.config.memoryAllowsExtraRun,
+          providerBackoff: snapshot.config.providerBackoff,
           hostProcessId: snapshot.config.hostProcessId,
           pluginCommandHosts: snapshot.config.pluginCommandHosts,
         },
@@ -582,6 +594,9 @@ export function runCronSchedulerInWorker(
       result.launches.push(...requested.launches);
       result.preparing.push(...requested.preparing);
       result.skipped.push(...requested.skipped);
+      if (requested.promotedReceiptIds) {
+        result.promotedReceiptIds = requested.promotedReceiptIds;
+      }
       result.jobs.push(...requested.accepted.map((entry) => entry.job));
       result.jobs.push(...requested.launches.map((entry) => entry.job));
       result.jobs.push(...requested.skipped.flatMap((entry) => (entry.job ? [entry.job] : [])));

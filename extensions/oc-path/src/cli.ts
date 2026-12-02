@@ -95,7 +95,7 @@ async function loadOcPathFile(
   mode: OutputMode,
   params: { requireUtf8?: boolean } = {},
 ): Promise<OcAst | null> {
-  const kind = inferKind(fileName);
+  const kind = inferKind(fileName) ?? inferKind(absPath);
   // A blocking open can hang on a FIFO before stat can reject it. O_NONBLOCK
   // preserves regular-file and symlink reads while making that check reachable.
   const handle = await fs.open(absPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
@@ -286,8 +286,9 @@ export function registerPathCli(program: Command): void {
     if (pattern === null) {
       return;
     }
-    // File-slot wildcards would silently ENOENT during readFile; reject.
-    if (/[*?]/.test(pattern.file)) {
+    // The parser already split query delimiters; a remaining ? is a literal filename character.
+    // File-slot * wildcards would silently ENOENT during readFile; reject.
+    if (pattern.file.includes("*")) {
       emitError(
         mode,
         `find: file-slot wildcards are not supported (got "${pattern.file}"). ` +

@@ -80,6 +80,7 @@ extension OpenClawChatViewModel {
     }
 
     func beginSessionBranchSwitchActivity(for session: SessionSnapshot) -> SessionBranchSwitchActivity {
+        self.invalidateHistoryCursor(replacingCanonicalHistory: true)
         self.nextSessionBranchSwitchGeneration &+= 1
         let activity = SessionBranchSwitchActivity(
             session: session,
@@ -132,6 +133,7 @@ extension OpenClawChatViewModel {
     @discardableResult
     func performStartNewSession(
         agentID: String? = nil,
+        inheritCurrentSession: Bool = false,
         worktree: Bool,
         worktreeBaseRef: String? = nil,
         routeLease: OpenClawChatNewSessionRouteLease? = nil) async -> Bool
@@ -150,7 +152,8 @@ extension OpenClawChatViewModel {
                 self.activeAgentId ??
                 OpenClawChatSessionKey.agentID(from: self.resolvedMainSessionKey))?
             .lowercased()
-        let parentSessionKey = requestedAgentID == nil || requestedAgentID == currentAgentID
+        // Global/sidebar creation uses Gateway defaults; only in-chat /new inherits.
+        let parentSessionKey = inheritCurrentSession && (requestedAgentID == nil || requestedAgentID == currentAgentID)
             ? self.sessionKey
             : nil
         let next: String
@@ -569,12 +572,14 @@ extension OpenClawChatViewModel {
         guard let entryID = Self.sessionMutationEntryID(for: message) else { return }
         guard self.canPerformMessageSessionAction else { return }
         let initiatingSession = self.currentSessionSnapshot()
+        let textRevision = self.composerRevision(for: initiatingSession.key)
         guard await self.beginOutboxSessionMutation(initiatingSession) else { return }
         guard self.isCurrentSession(initiatingSession) else {
             await self.cancelOutboxSessionMutation(initiatingSession)
             return
         }
         do {
+            self.invalidateHistoryCursor(replacingCanonicalHistory: true)
             let result = try await self.transport.rewindSession(
                 sessionKey: initiatingSession.key,
                 entryId: entryID)
@@ -587,9 +592,12 @@ extension OpenClawChatViewModel {
             self.replyTarget = nil
             self.runMessageScopesByRunID.removeAll()
             self.provisionalFinalMessagesByID.removeAll()
-            self.input = result.editorText ?? ""
+            if self.composerRevision(for: initiatingSession.key) == textRevision {
+                self.input = result.editorText ?? ""
+                self.restoreEditorAttachments(result.editorAttachments)
+            }
             self.narration = ChatNarration()
-            self.restoreEditorAttachments(result.editorAttachments)
+            self.invalidateHistoryCursor(replacingCanonicalHistory: true)
             let historyRequest = self.beginHistoryRequest(for: initiatingSession)
             _ = await self.refreshHistoryAfterRun(historyRequest: historyRequest)
             guard self.isCurrentSession(initiatingSession) else {
@@ -789,6 +797,7 @@ extension OpenClawChatViewModel {
             self.runMessageScopesByRunID.removeAll()
             self.provisionalFinalMessagesByID.removeAll()
             self.narration = ChatNarration()
+            self.invalidateHistoryCursor(replacingCanonicalHistory: true)
             await self.reconcileSessionBranchChange(
                 switchActivity,
                 confirmedLeafEntryID: normalizedLeafEntryID)

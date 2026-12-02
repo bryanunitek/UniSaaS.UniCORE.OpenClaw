@@ -5,6 +5,7 @@ import {
   type ScheduledAdmissionFacts,
   type ScheduledExecutionFacts,
 } from "./execution-context.js";
+import { createTestCronOperatorSource } from "./execution-context.test-support.js";
 import type { CronStoredJob } from "./types.js";
 
 const PARENT_KEY = "agent:main:dashboard:parent";
@@ -73,38 +74,6 @@ function ready(j: CronStoredJob, f: ScheduledAdmissionFacts): ScheduledExecution
     throw new Error(`expected ready, got ${JSON.stringify(result)}`);
   }
   return result.facts;
-}
-
-function operatorSource() {
-  return {
-    executionRevision: "exec-1",
-    source: {
-      version: 1,
-      agentId: "main",
-      sessionKey: PARENT_KEY,
-      sessionId: "parent-session",
-      lifecycleRevision: "rev-1",
-      sourceRunId: "source-run",
-      snapshot: {
-        profileId: "profile-1",
-        scopes: ["operator.admin"],
-        assignedRole: null,
-        githubLogin: null,
-        grant: null,
-        aliasBindingIds: [],
-        authPolicy: {
-          generation: "",
-          grantGeneration: "grant-gen",
-          role: "operator",
-          authMethod: "device-token",
-        },
-        device: { deviceId: "device-1", key: "a".repeat(64) },
-        controlUiAdmin: true,
-        localOperator: false,
-        sourceIngress: "control-ui",
-      },
-    },
-  } as unknown as NonNullable<CronStoredJob["operatorSource"]>;
 }
 
 describe("buildScheduledExecutionContext principals", () => {
@@ -177,7 +146,7 @@ describe("buildScheduledExecutionContext principals", () => {
   it("prefers the operator source and names its exact incarnation", () => {
     const stored = parentLinked({
       sessionTarget: `session:${PARENT_KEY}`,
-      operatorSource: operatorSource(),
+      operatorSource: createTestCronOperatorSource(PARENT_KEY),
     });
     const context = ready(stored, facts({ runSessionKey: PARENT_KEY }));
     expect(context.principal).toMatchObject({
@@ -222,6 +191,56 @@ describe("buildScheduledExecutionContext principals", () => {
       fileScope: "root",
       bootstrap: "cron-allowlist",
     });
+  });
+
+  // Jobs created before #179062 name their conversation only by key.
+  const KEY_OWNER = { agentId: "main", sessionKey: PARENT_KEY, accountId: "default" };
+  const LIVE_ROW = {
+    sessionId: "parent-session",
+    lifecycleRevision: "rev-2",
+    archived: false,
+    sandboxRequired: true,
+    workspaceDir: "/work/parent",
+  };
+
+  it("gives a key-only detached job its conversation's current memory and nothing else", () => {
+    const context = ready(
+      job({ owner: KEY_OWNER }),
+      facts({ parentRow: LIVE_ROW, requesterCheck: undefined }),
+    );
+    expect(context.principal).toEqual({ kind: "unbound-parent", parentSessionKey: PARENT_KEY });
+    expect(context.authority).toMatchObject({ owner: true, basis: "legacy" });
+    expect(context.resources).toMatchObject({
+      memory: {
+        source: "parent",
+        parent: {
+          agentId: "main",
+          sessionKey: PARENT_KEY,
+          sessionId: "parent-session",
+          lifecycleRevision: "rev-2",
+        },
+        owner: true,
+      },
+      boardSessionKey: RUN_KEY,
+      workspace: { source: "run-session" },
+      sandbox: { required: false, basis: [] },
+    });
+    // A recorded requester's check for this occurrence decides the memory owner bit only.
+    const checked = ready(
+      job({ owner: KEY_OWNER, createdActor: PROFILE_ACTOR }),
+      facts({ parentRow: LIVE_ROW, requesterCheck: { owner: false } }),
+    );
+    expect(checked.authority).toMatchObject({ owner: true, basis: "legacy" });
+    expect(checked.resources.memory).toMatchObject({ source: "parent", owner: false });
+  });
+
+  it.each<[string, Partial<CronStoredJob>, ScheduledAdmissionFacts["parentRow"]]>([
+    ["its conversation is archived", {}, { ...LIVE_ROW, archived: true }],
+    ["its conversation is removed", {}, { missing: true }],
+    ["it runs inside a session", { sessionTarget: `session:${PARENT_KEY}` }, LIVE_ROW],
+  ])("keeps a key-only job's run-session memory when %s", (_, overrides, parentRow) => {
+    const context = ready(job({ owner: KEY_OWNER, ...overrides }), facts({ parentRow }));
+    expect(context.resources.memory).toEqual({ source: "run-session" });
   });
 
   it("keeps trusted-policy jobs with an owner key requester-scoped", () => {

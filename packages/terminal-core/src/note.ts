@@ -31,15 +31,19 @@ function wrapLine(line: string, maxWidth: number): string[] {
 
   // Printable ASCII width equals length; reuse that fact for every word and candidate.
   const isPrintableAscii = /^[\u0020-\u007E]*$/.test(content);
-  const words = content.split(/\s+/).filter(Boolean);
+  let wordEnd = 0;
   const lines: string[] = [];
   let current = "";
   let prefix = firstPrefix;
   let available = firstWidth;
 
-  for (const word of words) {
+  for (const wordMatch of content.matchAll(/\S+/g)) {
+    const word = wordMatch[0];
+    const whitespace = content.slice(wordEnd, wordMatch.index);
+    const separator = /^ +$/.test(whitespace) ? whitespace : " ";
+    wordEnd = wordMatch.index + word.length;
     if (current) {
-      const candidate = `${current} ${word}`;
+      const candidate = `${current}${separator}${word}`;
       if ((isPrintableAscii ? candidate.length : visibleWidth(candidate)) <= available) {
         current = candidate;
         continue;
@@ -80,7 +84,7 @@ function wrapLine(line: string, maxWidth: number): string[] {
     current = word;
   }
 
-  if (current || words.length === 0) {
+  if (current || lines.length === 0) {
     lines.push(prefix + current);
   }
 
@@ -140,15 +144,29 @@ function createNoteOutput(output: NodeJS.WriteStream, columns: number): NodeJS.W
   return adaptedOutput;
 }
 
+function shouldSuppressNotes(): boolean {
+  return (
+    suppressNotesStorage.getStore() === true ||
+    isSuppressedByEnv(process.env.OPENCLAW_SUPPRESS_NOTES)
+  );
+}
+
+/** Preserve shell syntax and here-document delimiters when the operator copies a command. */
+export function noteCommandBlock(commands: string) {
+  if (!shouldSuppressNotes()) {
+    resolveNoteOutput().write(`
+${commands}
+
+`);
+  }
+}
+
 export function noteToStream(
   message: unknown,
   title: string | undefined,
   output: NodeJS.WriteStream,
 ) {
-  if (
-    suppressNotesStorage.getStore() === true ||
-    isSuppressedByEnv(process.env.OPENCLAW_SUPPRESS_NOTES)
-  ) {
+  if (shouldSuppressNotes()) {
     return;
   }
   const columns = resolveNoteColumns(output.columns);

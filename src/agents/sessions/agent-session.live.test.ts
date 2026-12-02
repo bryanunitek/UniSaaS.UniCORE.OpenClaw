@@ -67,7 +67,7 @@ async function resolveLiveModel(
     throw new Error(`No Anthropic Haiku model found for ${requestedModelId}`);
   }
   return {
-    model,
+    model: { ...model, maxTokens: Math.min(model.maxTokens, 512) },
     modelRegistry,
   };
 }
@@ -89,8 +89,9 @@ async function createLiveSession(
   const sessionManager = SessionManager.inMemory();
   const settingsManager = SettingsManager.inMemory({
     defaultThinkingLevel: "off",
-    // Exercise the normal summary budget; a 128-token reserve caps turn-prefix summaries at 64.
-    compaction: { enabled: true, keepRecentTokens: 0 },
+    // Turn-prefix summarization gets half the reserve. Leave room for the structured summary
+    // so this fixture tests checkpoint creation, not truncation at a 64-token limit.
+    compaction: { enabled: true, reserveTokens: 1_024, keepRecentTokens: 0 },
     retry: {
       enabled: false,
       provider: { timeoutMs: PROVIDER_TIMEOUT_MS, maxRetryDelayMs: 0 },

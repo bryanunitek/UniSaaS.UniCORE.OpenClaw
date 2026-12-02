@@ -427,6 +427,9 @@ beforeAll(async () => {
     gateway: { auth: { mode: "token", token } },
     hooks: { enabled: false },
     logging: { consoleLevel: "error", audit: { enabled: false, executionIdentity: false } },
+    // Keep the refusal scenarios on the strict preset. The default queues a separate
+    // follow-up rather than admitting the source into the incumbent's turn.
+    messages: { queue: { collaborativeSteeringFallback: "reject" } },
     models: {
       mode: "replace",
       providers: {
@@ -622,12 +625,7 @@ export async function updateSenderPolicies(policies: Record<string, { deny: stri
 export function configureProofCollaboration(allow: boolean | undefined, bobDenied = false) {
   return patchProofConfig(
     {
-      messages: {
-        queue: {
-          allowCollaborativeSteering: allow ?? null,
-          collaborativeSteeringFallback: "reject",
-        },
-      },
+      messages: { queue: { allowCollaborativeSteering: allow ?? null } },
       tools: {
         toolsBySender: {
           "id:alice": { deny: null },

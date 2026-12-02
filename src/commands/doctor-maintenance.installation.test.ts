@@ -620,8 +620,8 @@ async function runInstallationCase(params: {
       const maintenance = await admission;
       if (params.inspectionScenario) {
         vi.spyOn(performance, "now").mockImplementation(() => inspectionClock);
-        // Charge both fresh byte validation and fallback snapshots: reusing decoded
-        // rows does not remove the fresh read at each native authority boundary.
+        // Charge every update-ledger read (fresh byte validation and fallback
+        // snapshots) made while native inspection runs.
         const readVersion = sqliteSnapshotSource.readSqliteSourceContentVersionSync;
         vi.spyOn(sqliteSnapshotSource, "readSqliteSourceContentVersionSync").mockImplementation(
           (pathname) => {
@@ -677,7 +677,14 @@ async function runInstallationCase(params: {
           finishError = error;
         }
         if (params.nativePolicy) {
-          if (params.nativePolicy === "disabled-before") {
+          if (params.nativePolicy === "disabled-before" && params.platform === "win32") {
+            // A disabled Scheduled Task cannot run; Doctor names the start command instead.
+            expect(finishError).toBeUndefined();
+            expectOriginal(["stop", "repair-state"], false);
+            expect(runtime.log).toHaveBeenCalledWith(
+              expect.stringContaining("Scheduled Task is disabled"),
+            );
+          } else if (params.nativePolicy === "disabled-before") {
             expect(finishError).toBeUndefined();
             expectOriginal(["stop", "repair-state", "restart"], true);
           } else {
@@ -770,6 +777,9 @@ async function runInstallationCase(params: {
           ]);
           expect(maintenance?.warnings).toEqual([
             expect.stringContaining("openclaw gateway install --force --port 19989"),
+            ...(outcome === "recovery-pending"
+              ? [expect.stringContaining("Keep the Gateway stopped until Doctor")]
+              : []),
           ]);
           expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining(outcome));
           expect(mocks.health).not.toHaveBeenCalled();
@@ -795,11 +805,10 @@ async function runInstallationCase(params: {
           return;
         }
         if (params.inspectionScenario === "slow-admission") {
+          // Slow update-ledger reads stay out of native inspection: admission is
+          // reread before each native mutation, not at every inspection boundary.
           expect(installationInspectionElapsedMs.length).toBeGreaterThan(0);
-          for (const elapsed of installationInspectionElapsedMs) {
-            expect(elapsed).toBeGreaterThan(0);
-            expect(elapsed).toBeLessThan(5000);
-          }
+          expect(installationInspectionElapsedMs.every((elapsed) => elapsed === 0)).toBe(true);
         }
         if (initiallyStopped) {
           expectInstallation(["repair-state"]);
@@ -908,6 +917,14 @@ it.each<InstallationCase>([
 ])("repairs installation drift with doctor --fix (%j)", async (scenario) =>
   runInstallationCase({ ...scenario, mode: "direct" }),
 );
+
+it("leaves a disabled Windows Scheduled Task stopped and names the start command", async () =>
+  runInstallationCase({
+    platform: "win32",
+    mode: "maintenance",
+    definitionRepair: "not-needed",
+    nativePolicy: "disabled-before",
+  }));
 
 it.each([
   "disabled-before",

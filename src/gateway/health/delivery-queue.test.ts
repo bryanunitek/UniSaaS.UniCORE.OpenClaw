@@ -23,7 +23,41 @@ beforeEach(() => {
   countIngress.mockReset().mockResolvedValue({ failed: [], pressure: [] });
 });
 
+it("reads ingress health without waiting for outbound storage", async () => {
+  const outbound = Promise.withResolvers<typeof outboundFailed>();
+  countOutbound.mockReturnValueOnce(outbound.promise);
+  countIngress.mockResolvedValueOnce({ failed: ingressFailed, pressure: [] });
+  const summary = buildDeliveryQueueHealthSummary();
+  try {
+    expect(countIngress).toHaveBeenCalledTimes(1);
+  } finally {
+    outbound.resolve(outboundFailed);
+    await summary;
+  }
+  expect(await summary).toEqual({ failed: outboundFailed, ingressFailed });
+});
+
 it.each([
+  [
+    "mixed retained history and unresolved outbound failures",
+    [
+      {
+        queueName: "outbound",
+        count: 3,
+        retainedCount: 2,
+        oldestFailedAt: 500,
+        oldestUnresolvedAt: 1_500,
+      },
+    ],
+    { failed: [], pressure: [] },
+    { failed: [{ queueName: "outbound", count: 1, oldestFailedAt: 1_500 }] },
+  ],
+  [
+    "only terminal receipts and no current failures",
+    [{ queueName: "outbound", count: 1, retainedCount: 1, oldestFailedAt: 500 }],
+    { failed: [], pressure: [] },
+    undefined,
+  ],
   [
     "outbound failures on ingress rejection",
     outboundFailed,

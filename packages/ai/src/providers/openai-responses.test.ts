@@ -26,9 +26,9 @@ vi.mock("openai", () => ({
   },
 }));
 
-import { createOpenAIResponsesClient } from "../transports/openai-responses-client.js";
 import type { OpenAIResponsesOptions as Options } from "../transports/openai-responses-contracts.js";
 import { buildOpenAIResponsesParams } from "../transports/openai-responses-params-internal.js";
+import { createOpenAIResponsesClient } from "./openai-provider-client.js";
 import { makeOpenAIProviderModel } from "./openai-provider.test-support.js";
 import { streamOpenAIResponses, streamSimpleOpenAIResponses } from "./openai-responses.js";
 
@@ -253,6 +253,8 @@ describe("OpenAI Responses provider", () => {
   it.each([
     { id: "gpt-6.1-sol", reasoningEffort: undefined, expectedEffort: undefined },
     { id: "gpt-6.1-sol", reasoningEffort: "minimal", expectedEffort: "low" },
+    { id: "gpt-6.1-terra", reasoningEffort: "medium", expectedEffort: "medium" },
+    { id: "gpt-6.1-terra", reasoningEffort: "none", expectedEffort: "none" },
     { id: "gpt-6-luna", reasoningEffort: "max", expectedEffort: "max" },
   ] as const)(
     "honors $id reasoning and sampling without catalog metadata for $reasoningEffort",

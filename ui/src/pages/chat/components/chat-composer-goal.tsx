@@ -10,12 +10,12 @@ import type { SessionGoal } from "../../../api/types.ts";
 import { Icon } from "../../../components/solid/icon.tsx";
 import { useScrollState } from "../../../components/solid/scroll-state.ts";
 import { StrokeIcon } from "../../../components/solid/stroke-icon.tsx";
-import { registerChatGoalsEnglish } from "../../../i18n/locales/en-chat-goals.ts";
+import { registerChatGoalsOptionalEnglish } from "../../../i18n/locales/en-chat-goals-optional.ts";
 import type { ChatGoalAction, ChatGoalRecovery } from "../../../lib/chat/chat-types.ts";
 import { registerEnglishCatalog, t } from "../../../lib/reactive/i18n.ts";
 import { readVisibleTime } from "../../../lib/reactive/visible-clock.ts";
 
-registerEnglishCatalog(registerChatGoalsEnglish);
+registerEnglishCatalog(registerChatGoalsOptionalEnglish);
 
 export function GoalIcon() {
   return (
@@ -28,7 +28,7 @@ export function GoalIcon() {
 }
 
 const goalStatusIcons = {
-  paused: "pause",
+  paused: "pauseFilled",
   blocked: "alertTriangle",
   usage_limited: "alertTriangle",
   budget_limited: "alertTriangle",
@@ -55,10 +55,10 @@ type ChatGoalProps = {
 
 const goalActions = ["edit", "pause", "resume", "clear"] as const;
 const goalActionIcons = {
-  edit: "penLine",
-  pause: "pause",
-  resume: "play",
-  clear: "trash",
+  edit: "pencil",
+  pause: "pauseFilled",
+  resume: "playRounded",
+  clear: "trashSimple",
 } as const;
 
 type GoalPresentationProps = Pick<
@@ -77,7 +77,7 @@ export function ChatGoalActions(props: GoalPresentationProps) {
       : action === "pause"
         ? props.goal.status === "active"
         : action === "resume"
-          ? props.goal.status !== "active"
+          ? props.goal.status !== "active" || props.resumeBusy === false
           : true);
   return (
     <span class="agent-chat__goal-command-actions">
@@ -88,7 +88,7 @@ export function ChatGoalActions(props: GoalPresentationProps) {
           disabled={!props.connected}
           onClick={() => void props.resumeRecovery?.onCheck()}
         >
-          <Icon name="play" />
+          <Icon name="playRounded" />
           <span class="agent-chat__goal-action-label">{t("chat.goals.retryResume")}</span>
         </button>
       </Show>

@@ -6,6 +6,7 @@ import {
   configureProofCollaboration,
   createScenario,
   expectProofIdle,
+  FOLLOWUP_REPLY,
   humanReplies,
   proofDeliveries,
   runHuman,
@@ -178,8 +179,11 @@ export async function verifyCollaborativeCancellation(signal: AbortSignal) {
           } else {
             expect(bobResult.error, id).toBeUndefined();
             expect(bobResult.result?.deferredToActiveRun).toBe("followup");
-            // Incumbent cancellation queues Bob automatically, without an explicit-command notice.
-            expect(replies.filter((reply) => reply.sender === "bob")).toEqual([]);
+            // A steer that falls back is not an explicit /followup command.
+            expect(replies).not.toContainEqual({
+              sender: "bob",
+              text: FOLLOWUP_REPLY,
+            });
             expect(scenario.accepted).toMatchObject({ status: "accepted" });
             expect(scenario.sourceRequests.length).toBeGreaterThan(0);
             expect(scenario.targetRequests.length).toBeGreaterThan(0);

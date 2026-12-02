@@ -1,5 +1,5 @@
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
-import { resolvePhysicalSessionStorePath } from "../../../config/sessions/session-store-path.js";
+import { preparePhysicalSessionStorePath } from "../../../config/sessions/session-store-path.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
 import { parseAgentSessionKey } from "../../../routing/session-key.js";
 import { sanitizeForPromptLiteral } from "../../sanitize-for-prompt.js";
@@ -9,6 +9,7 @@ import {
 } from "../../tools/sessions-helpers.js";
 import { resolveSubagentCompletionResultText } from "../completion/subagent-completion-result.js";
 import { isSubagentRunVisibleToSession } from "./subagent-control-scope.js";
+import { subagentWorkerOutcomeStatus } from "./subagent-lifecycle-events.js";
 import { buildSubagentList, captureSubagentListReadContext } from "./subagent-list.js";
 import { subagentRuns } from "./subagent-registry-memory.js";
 import { buildSubagentRunReadIndexFromRuns } from "./subagent-registry-queries.js";
@@ -49,7 +50,6 @@ function hasOutstandingCompletion(entry: SubagentRunRecord): boolean {
   }
   return (
     entry.completion?.required === true &&
-    entry.delivery?.disposition !== "intentional_non_delivery" &&
     ["pending", "in_progress", "failed", "suspended"].includes(entry.delivery?.status ?? "pending")
   );
 }
@@ -60,7 +60,7 @@ function formatPendingResult(entry: SubagentRunRecord): string {
     "-",
     `run_json=${quotePromptData(entry.runId)};`,
     `session_json=${quotePromptData(entry.childSessionKey)};`,
-    `outcome=${entry.execution.outcome?.status ?? "unknown"};`,
+    `outcome=${subagentWorkerOutcomeStatus(entry.endedReason, entry.execution.outcome)};`,
     `delivery=${entry.delivery?.status ?? "pending"};`,
     `requester_continuation=${entry.requesterSettleWake ? "pending" : "none"};`,
     `task_json=${quotePromptData(truncateUtf16Safe(entry.task, 96))};`,
@@ -87,7 +87,7 @@ export async function buildActiveSubagentRuntimeContext(params: {
   if (!agentId) {
     return undefined;
   }
-  const storePath = resolvePhysicalSessionStorePath(
+  const storePath = await preparePhysicalSessionStorePath(
     { sessionKey: controllerSessionKey, agentId },
     params.cfg,
   );

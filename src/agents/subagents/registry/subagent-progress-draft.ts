@@ -2,6 +2,8 @@ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type { ProgressContinuationDraft } from "../../../channels/progress-continuation.js";
 import { onAgentEventForRun, type AgentEventPayload } from "../../../infra/agent-events.js";
 import type { AcceptedSessionSpawn } from "../../accepted-session-spawn.js";
+import { formatSubagentProgressReference } from "../../agent-activity-presentation.js";
+import { subagentWorkerOutcomeStatus } from "./subagent-lifecycle-events.js";
 import { getSubagentRunsForChildSession } from "./subagent-registry-memory.js";
 import { subscribeSubagentRunChanges } from "./subagent-registry-publication.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
@@ -83,21 +85,32 @@ function projectActivity(event: AgentEventPayload, itemId: string): ProgressItem
 function projectChild(entry: SubagentRunRecord): ProgressItem {
   const paused = entry.pauseReason === "sessions_yield";
   const ended = entry.execution.status === "terminal" && !paused;
-  const outcome = ended ? entry.execution.outcome?.status : undefined;
+  const outcome = ended
+    ? subagentWorkerOutcomeStatus(entry.endedReason, entry.execution.outcome)
+    : undefined;
   return {
     itemId: taskId(entry),
     kind: "subagent",
-    title: truncateUtf16Safe(entry.label ?? entry.taskName ?? "Delegated work", 120),
+    title: [
+      truncateUtf16Safe(entry.label ?? entry.taskName ?? "Subagent", 120),
+      formatSubagentProgressReference(entry.childSessionKey),
+    ]
+      .filter(Boolean)
+      .join(" "),
     phase: ended ? "end" : "update",
     status:
       outcome === "ok"
         ? "completed"
         : outcome === "error" || outcome === "timeout"
           ? "failed"
-          : ended || paused
-            ? undefined
-            : "running",
-    summary: paused ? "waiting" : ended && !outcome ? "outcome unknown" : undefined,
+          : outcome === "killed"
+            ? "stopped"
+            : outcome === "interrupted"
+              ? "interrupted"
+              : ended || paused
+                ? undefined
+                : "running",
+    summary: paused ? "waiting" : outcome === "unknown" ? "outcome unknown" : undefined,
   };
 }
 

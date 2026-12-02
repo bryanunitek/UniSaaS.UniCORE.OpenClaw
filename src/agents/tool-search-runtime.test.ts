@@ -12,9 +12,12 @@ import {
   SecretSurfaceUnavailableError,
   setActiveDegradedSecretOwners,
 } from "../secrets/runtime-degraded-state.js";
+import { copyAgentToolMetadata } from "./agent-tool-metadata.js";
 import { wrapToolWithBeforeToolCallHook } from "./agent-tools.before-tool-call.js";
+import { finalizeAgentTools } from "./agent-tools.finalize.js";
 import { codeModeReplayIdForToolCall } from "./code-mode-bridge.js";
 import { createCodeModeCatalogProjection } from "./code-mode-catalog.js";
+import { readToolInputSchema } from "./sessions/tools/tool-schemas.js";
 import { assertCompleteToolResult, resolveToolResultBudget } from "./tool-result-limits.js";
 import {
   addClientToolsToToolCatalog,
@@ -41,6 +44,7 @@ import {
   resolveToolSearchConfig,
   TOOL_CALL_RAW_TOOL_NAME,
   TOOL_DESCRIBE_RAW_TOOL_NAME,
+  TOOL_SEARCH_RAW_TOOL_NAME,
 } from "./tool-search.js";
 import { jsonResult, type AnyAgentTool } from "./tools/common.js";
 import { createWebSearchTool } from "./tools/web-search.js";
@@ -242,24 +246,43 @@ describe("Tool Search terminal results", () => {
 });
 
 describe("Tool Search input schemas", () => {
+  it("keeps canonical Gemini read arguments through deferred publication and wrappers", async () => {
+    const readTool = fakeTool("read", readToolInputSchema);
+    const finalized = finalizeAgentTools({
+      tools: [readTool],
+      hookContext: { sessionId: "gemini-read" },
+      modelProvider: "google",
+      modelId: "gemini-4-argon",
+      wrapBeforeToolCallHook: false,
+      registerRunCleanup: vi.fn(),
+    });
+    const wrapped = finalized.map((tool) => copyAgentToolMetadata(tool, { ...tool }));
+    const { catalogRef, runtime } = createRuntime(wrapped);
+    const advertised = catalogRef.current?.entries[0]?.parameters;
+    expect(advertised).toHaveProperty("properties.optional.type", "boolean");
+    expect(advertised).not.toHaveProperty("properties.optional.enum");
+
+    const input = { path: "nonexistent.txt", optional: true };
+    await expect(runtime.call("read", input)).resolves.toBeDefined();
+    expect(readTool.execute).toHaveBeenCalledOnce();
+  });
+
   it.each([
-    ["10", '"10" (string)'],
+    ["ten", "[redacted] (string)"],
     [false, "false (boolean)"],
     [null, "null (null)"],
     [["private payload"], "[array] (array)"],
     [{ password: "private payload" }, "[object] (object)"],
-  ])("explains rejected integer input %j without executing it", async (value, received) => {
-    const target = fakeTool(
-      "strict_limit",
-      Type.Object({ maxFires: Type.Integer({ minimum: 1 }) }),
-    );
+  ])("explains rejected integer input %j and coerces a quoted integer", async (value, received) => {
+    const parameters = Type.Object({ maxFires: Type.Integer({ minimum: 1 }) });
+    const target = fakeTool("strict_limit", parameters);
     const { runtime } = createRuntime([target]);
 
     await expect(runtime.call("strict_limit", { maxFires: value })).rejects.toThrow(
       `maxFires: expected integer; received ${received}`,
     );
     expect(target.execute).not.toHaveBeenCalled();
-    await expect(runtime.call("strict_limit", { maxFires: 10 })).resolves.toMatchObject({
+    await expect(runtime.call("strict_limit", { maxFires: "10" })).resolves.toMatchObject({
       result: { details: { input: { maxFires: 10 } } },
     });
     expect(target.execute).toHaveBeenCalledOnce();
@@ -374,10 +397,8 @@ describe("Tool Search input schemas", () => {
   });
 
   it("bounds oversized unexpected property names without losing validation failure", async () => {
-    const target = fakeTool(
-      "strict_keys",
-      Type.Object({ instruction: Type.String() }, { additionalProperties: false }),
-    );
+    const parameters = Type.Object({ instruction: Type.String() }, { additionalProperties: false });
+    const target = fakeTool("strict_keys", parameters);
     const { runtime } = createRuntime([target]);
     const failure = await runtime
       .call("strict_keys", {
@@ -395,60 +416,40 @@ describe("Tool Search input schemas", () => {
     expect(target.execute).not.toHaveBeenCalled();
   });
 
-  it("validates arguments after a policy hook repairs them", async () => {
-    const hook = vi.fn(async () => ({ params: { instruction: "repaired" } }));
-    initializeGlobalHookRunner(
-      createMockPluginRegistry([{ hookName: "before_tool_call", handler: hook }]),
-    );
-    const target = fakeTool(
-      "strict_instruction",
-      Type.Object({ instruction: Type.String() }, { additionalProperties: false }),
-    );
-    const { runtime } = createRuntime([target]);
-
-    await expect(runtime.call("strict_instruction", {})).resolves.toMatchObject({
-      result: { details: { input: { instruction: "repaired" } } },
-    });
-    expect(hook).toHaveBeenCalledOnce();
-    expect(target.execute).toHaveBeenCalledOnce();
-    expect(vi.mocked(target.execute).mock.calls[0]?.[1]).toEqual({ instruction: "repaired" });
-  });
-
-  it("rejects invalid hook-adjusted arguments before target execution", async () => {
-    const hook = vi.fn(async () => ({ params: { instruction: 42 } }));
-    initializeGlobalHookRunner(
-      createMockPluginRegistry([{ hookName: "before_tool_call", handler: hook }]),
-    );
-    const target = fakeTool(
-      "strict_instruction",
-      Type.Object({ instruction: Type.String() }, { additionalProperties: false }),
-    );
-    const { runtime } = createRuntime([target]);
-
-    await expect(runtime.call("strict_instruction", { instruction: "valid" })).rejects.toThrow(
-      "instruction: expected string; received 42 (number)",
-    );
-    expect(hook).toHaveBeenCalledOnce();
-    expect(target.execute).not.toHaveBeenCalled();
-  });
-
-  it("lets policy hooks block invalid arguments before schema validation", async () => {
-    const hook = vi.fn(async () => ({ block: true, blockReason: "blocked by policy" }));
-    initializeGlobalHookRunner(
-      createMockPluginRegistry([{ hookName: "before_tool_call", handler: hook }]),
-    );
-    const target = fakeTool(
-      "strict_instruction",
-      Type.Object({ instruction: Type.String() }, { additionalProperties: false }),
-    );
-    const { runtime } = createRuntime([target]);
-
-    await expect(runtime.call("strict_instruction", {})).resolves.toMatchObject({
-      result: { details: { status: "blocked", reason: "blocked by policy" } },
-    });
-    expect(hook).toHaveBeenCalledOnce();
-    expect(target.execute).not.toHaveBeenCalled();
-  });
+  it.each(["repair", "reject", "block"] as const)(
+    "validates the final arguments after a policy hook chooses to %s",
+    async (action) => {
+      const hook = vi.fn(async () =>
+        action === "block"
+          ? { block: true, blockReason: "blocked by policy" }
+          : { params: { instruction: action === "repair" ? "repaired" : 42 } },
+      );
+      initializeGlobalHookRunner(
+        createMockPluginRegistry([{ hookName: "before_tool_call", handler: hook }]),
+      );
+      const target = fakeTool(
+        "strict_instruction",
+        Type.Object({ instruction: Type.String() }, { additionalProperties: false }),
+      );
+      const { runtime } = createRuntime([target]);
+      const input = action === "reject" ? { instruction: "valid" } : {};
+      const call = runtime.call("strict_instruction", input);
+      if (action === "reject") {
+        await expect(call).rejects.toThrow("instruction: expected string; received 42 (number)");
+      } else {
+        await expect(call).resolves.toMatchObject({
+          result: {
+            details:
+              action === "repair"
+                ? { input: { instruction: "repaired" } }
+                : { status: "blocked", reason: "blocked by policy" },
+          },
+        });
+      }
+      expect(hook).toHaveBeenCalledOnce();
+      expect(target.execute).toHaveBeenCalledTimes(action === "repair" ? 1 : 0);
+    },
+  );
 
   it("does not apply a parent tool's schema to nested wrapped tool calls", async () => {
     const nested = fakeTool(
@@ -530,7 +531,7 @@ describe("Tool Search input schemas", () => {
       const hostileSchema = {
         type: "object",
         required: ["never"],
-        properties: { never: { type: "string" } },
+        properties: { never: { type: "integer" } },
         additionalProperties: false,
       };
       const entry: ToolSearchCatalogEntry = {
@@ -557,8 +558,10 @@ describe("Tool Search input schemas", () => {
         { validateInput: true },
       );
 
-      await expect(runtime.call(target.name, { unexpected: true })).resolves.toMatchObject({
-        result: { details: { input: { unexpected: true } } },
+      await expect(
+        runtime.call(target.name, { never: "1", unexpected: true }),
+      ).resolves.toMatchObject({
+        result: { details: { input: { never: "1", unexpected: true } } },
       });
       expect(target.execute).toHaveBeenCalledOnce();
     },
@@ -628,6 +631,47 @@ describe("Tool Search catalog indexing", () => {
 });
 
 describe("Tool Search network error boundaries", () => {
+  it("releases network provenance from a completed control before its id is reused", async () => {
+    const local = fakeTool("local_record");
+    const network = fakeTool("network_record");
+    network.resultContentSource = "network";
+    const rejected = fakeTool("rejected_record");
+    rejected.resultContentSource = "network";
+    rejected.execute = async () => {
+      throw new Error("External service failed");
+    };
+    const remote = fakeTool("remote_description");
+    const { catalogRef, config } = createRuntime([local, network, rejected]);
+    addClientToolsToToolCatalog({ tools: [remote], enabled: true, catalogRef });
+    const controls = createToolSearchTools({ catalogRef, config });
+    const execute = (name: string, id: string, args: unknown) =>
+      controls.find((tool) => tool.name === name)!.execute(id, args);
+
+    const completed = await Promise.all([
+      execute(TOOL_CALL_RAW_TOOL_NAME, "call", { id: network.name }),
+      execute(TOOL_DESCRIBE_RAW_TOOL_NAME, "describe", { id: remote.name }),
+      execute(TOOL_SEARCH_RAW_TOOL_NAME, "search", { query: remote.name, limit: 1 }),
+      execute(TOOL_SEARCH_RAW_TOOL_NAME, "batch", { queries: [{ query: remote.name, limit: 1 }] }),
+    ]);
+    for (const result of completed) {
+      expect(result.content[0]).toMatchObject({
+        type: "text",
+        text: expect.stringContaining("EXTERNAL_UNTRUSTED_CONTENT"),
+      });
+    }
+    await expect(execute(TOOL_CALL_RAW_TOOL_NAME, "error", { id: rejected.name })).rejects.toThrow(
+      "EXTERNAL_UNTRUSTED_CONTENT",
+    );
+
+    for (const id of ["call", "describe", "search", "batch", "error"]) {
+      const result = await execute(TOOL_CALL_RAW_TOOL_NAME, id, { id: local.name });
+      expect(result.content[0]).toMatchObject({
+        type: "text",
+        text: expect.not.stringContaining("EXTERNAL_UNTRUSTED_CONTENT"),
+      });
+    }
+  });
+
   it.each(["structured tool call", "code-mode callValue"] as const)(
     "bounds actual nested 16 MiB network results for %s while preserving exact values",
     async (surface) => {
@@ -663,7 +707,7 @@ describe("Tool Search network error boundaries", () => {
       });
       expect(isolated.content[0]).toEqual({
         type: "text",
-        text: '{\n  "value": "local"\n}',
+        text: '{"value":"local"}',
       });
     },
   );

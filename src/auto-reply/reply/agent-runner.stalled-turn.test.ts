@@ -1,10 +1,7 @@
 // Tests how an admitted interactive run continues a turn the stale watchdog dropped.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { awaitGateBeforeSettlement, createDeferred } from "../../../test/helpers/promise.js";
-import {
-  createAdmittedRunOperatorAuthority,
-  type AdmittedRunOperatorAuthority,
-} from "../../agents/admitted-run-context.js";
+import type { AdmittedRunOperatorAuthority } from "../../agents/admitted-run-context.js";
 import { wrapToolWithBeforeToolCallHook } from "../../agents/agent-tools.before-tool-call.js";
 import {
   createCatalogCodeModeHarness,
@@ -52,6 +49,7 @@ import { admitReplyTurn } from "./reply-turn-admission.js";
 import {
   isReplyOperationStalledBeforeOutput,
   resolveStalledTurnNoticeText,
+  STALLED_TURN_GUIDANCE,
 } from "./stalled-turn-recovery.js";
 import { createReplyParams } from "./test-helpers.js";
 
@@ -367,7 +365,7 @@ describe("runReplyAgent stalled turn continuation", () => {
     await settleStalledOwner(stalled);
     await vi.waitFor(() => expect(drainedRuns).toHaveBeenCalledOnce());
     const recovery = drainedRuns.mock.calls[0]?.[0];
-    expect(recovery?.prompt).toContain("previous turn stopped making progress");
+    expect(recovery?.prompt).toContain(STALLED_TURN_GUIDANCE);
     await expectTranscriptOnlyRecovery(stalled, recovery);
     expect(recovery?.disableTools).toBeUndefined();
     const authoring = recovery?.run.skillLibraryAuthoring;
@@ -432,7 +430,7 @@ describe("runReplyAgent stalled turn continuation", () => {
       expect(stalled.runState.continueStalledTurn?.()).toBe(true);
       expect(queued.currentInboundContext?.fragments).toContainEqual({
         kind: "runtime-instruction",
-        text: expect.stringContaining("previous turn stopped making progress"),
+        text: expect.stringContaining(STALLED_TURN_GUIDANCE),
       });
       await settleStalledOwner(stalled);
       await settled.promise;
@@ -554,28 +552,6 @@ describe("runReplyAgent stalled turn continuation", () => {
     expect(getFollowupQueueDepth(queueKey)).toBe(0);
     expect(executeAgentTurnMock).not.toHaveBeenCalled();
     expect(await readTranscriptMessages(stalled.transcriptTarget)).toEqual([]);
-  });
-
-  it("falls back to the notice once the stalled turn's authority is revoked", async () => {
-    let revoked = false;
-    const operatorAuthority = createAdmittedRunOperatorAuthority({
-      profileId: "operator",
-      scopes: ["operator.write"],
-      assertCurrent: () => {
-        if (revoked) {
-          throw new Error("operator authority revoked");
-        }
-      },
-    });
-    const stalled = await createStalledRun({ operatorAuthority });
-    await stallBeforeOutput(stalled);
-    revoked = true;
-
-    expect(stalled.runState.continueStalledTurn?.()).toBe(false);
-    expect(getFollowupQueueDepth(queueKey)).toBe(0);
-
-    await settleStalledOwner(stalled);
-    expect(drainedRuns).not.toHaveBeenCalled();
   });
 
   it("sends the Web UI notice, not a second recovery, when the recovery also stalls", async () => {

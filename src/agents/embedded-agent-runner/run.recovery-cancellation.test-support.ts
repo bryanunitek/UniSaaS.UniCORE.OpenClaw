@@ -154,7 +154,9 @@ describe("recovery cancellation through the public run owner", () => {
   beforeEach(async () => {
     resetSharedRunIntegrationHarnessMocks();
     const { setRuntimeConfigSnapshot } = await import("../../config/runtime-snapshot.js");
-    setRuntimeConfigSnapshot({});
+    setRuntimeConfigSnapshot({
+      agents: { defaults: { model: { primary: "anthropic/test-model" } } },
+    });
     contextEngine.info.ownsCompaction = true;
     mockedGlobalHookRunner.hasHooks.mockImplementation(
       (name) => name === "before_compaction" || name === "after_compaction",
@@ -495,7 +497,7 @@ describe("recovery cancellation through the public run owner", () => {
         expect(persisted).toMatchObject({ activeWriterRunId: "replacement-writer" });
       } else {
         expect(persisted).toMatchObject({
-          totalTokens: 13_357,
+          totalTokens: 13_375,
           activeWriterRunId: runParams.runId,
           inputTokens: 3,
           outputTokens: 18,
@@ -511,7 +513,7 @@ describe("recovery cancellation through the public run owner", () => {
           target: { ...sessionTarget, activeWriterRunId: runParams.runId },
         });
       }
-      expect(accounting.fact?.currentContextSnapshot).toBeUndefined();
+      expect(accounting.fact?.currentContextSnapshot).toEqual({ tokens: 13_375 });
       expect(mockedRunEmbeddedAttempt).toHaveBeenCalledOnce();
       expect(mockedCompactDirect).not.toHaveBeenCalled();
     },
@@ -523,7 +525,9 @@ describe("recovery cancellation through the public run owner", () => {
       await import("../sessions/session-manager.js");
     const state = await createOpenClawTestState({ label: "fresh-persistent-recovery" });
     const { setRuntimeConfigSnapshot } = await import("../../config/runtime-snapshot.js");
-    setRuntimeConfigSnapshot({});
+    setRuntimeConfigSnapshot({
+      agents: { defaults: { model: { primary: "anthropic/test-model" } } },
+    });
     let manager: Awaited<ReturnType<typeof PersistentSessionManager.openAsync>> | undefined;
     let firstKeptEntryId: string | undefined;
     const runParams = {

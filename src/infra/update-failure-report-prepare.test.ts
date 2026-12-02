@@ -1,5 +1,11 @@
 import { expect, it } from "vitest";
-import { createUpdateFailureFact, type UpdateFailureFact } from "./update-failure-facts.js";
+import { UpdateCommandRecoveryPendingError } from "../cli/update-cli/update-command-recovery-error.js";
+import { DeferredPluginMigrationConflictError } from "./deferred-plugin-migrations.js";
+import {
+  createUpdateErrorFact,
+  createUpdateFailureFact,
+  type UpdateFailureFact,
+} from "./update-failure-facts.js";
 import { preparePublicUpdateFailureIdentifiers } from "./update-failure-public-identifiers.js";
 import {
   prepareUpdateFailureReport,
@@ -64,6 +70,17 @@ type Diagnostic = {
   title?: string;
 };
 const diagnostics: Diagnostic[] = [
+  {
+    name: "arbitrary exception prose remains local",
+    fact: {
+      check: "readyz",
+      code: "Error",
+      errorName: "Error",
+      message: "Validation refused for customer AcmeInternal during merger planning",
+    },
+    includes: ["Details retained locally"],
+    excludes: ["AcmeInternal", "merger planning", "Validation refused"],
+  },
   {
     name: "managed handoff filesystem identities",
     phase: "requested",
@@ -185,6 +202,40 @@ const diagnostics: Diagnostic[] = [
     excludes: [name, "refs/private/tenant"],
     title: `Update failure: ${id} (`,
   })),
+  // Git prints its progress banner first; the closed cause must survive capture and export.
+  ...(
+    [
+      [
+        [
+          "fatal: unable to access 'https://private-user",
+          "synthetic-private-token@private-host.example/repo.git/': Could not resolve host: private-host.example",
+        ].join(":"),
+        "unable to access; Could not resolve host",
+      ],
+      [
+        "private-user@private-host.example: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+        "Permission denied (publickey); Could not read from remote repository",
+      ],
+      [
+        "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly\nfatal: early EOF",
+        "EOF; RPC failed; early EOF",
+      ],
+      [
+        "private-user@private-host.example: Permission denied (publickey,private-host).\nCONFLICT (/home/private-user/secret): openclaw-staging",
+        "Permission denied",
+      ],
+    ] as const
+  ).map(([stderr, cause]) => ({
+    name: `git clone cause ${cause}`,
+    phase: "git-clone",
+    fact: createUpdateFailureFact({
+      check: "git-clone",
+      code: "command-failed",
+      message: `Cloning into '/home/private-user/openclaw-staging'...\n${stderr}`,
+    }),
+    includes: [`Failing check git-clone (command-failed): ${cause}`],
+    excludes: /private-user|private-host|synthetic-private-token|\/home\/|openclaw-staging/u,
+  })),
 ];
 it.each(diagnostics)("publishes only bounded diagnostic facts: $name", async (entry) => {
   const prepared = await report({
@@ -224,9 +275,35 @@ it("keeps allowlisted stderr causes alongside a classified startup fact", async 
     [
       "Failed phase candidate-gateway-startup: exit 1 (EACCES; Permission denied; plugin load failed: discord)",
     ],
-    ["/private/customer", "private-host", "synthetic-secret"],
+    /\/private\/customer|private-host|synthetic-secret/u,
   );
 });
+
+it.each([
+  { error: undefined, expected: undefined },
+  { error: " \n", expected: undefined },
+  {
+    error:
+      "EACCES: permission denied at /private/customer/config.json token=synthetic-secret\n" +
+      "private-host.example private-customer-text\n".repeat(1000),
+    expected: "EACCES; Permission denied",
+  },
+  { error: "custom-tool --token synthetic-secret", expected: "[redacted-diagnostic]" },
+])(
+  "renders only bounded public facts from the top-level error: $expected",
+  async ({ error, expected }) => {
+    const prepared = await report({}, { error });
+    const line = prepared.body.split("\n").find((value) => value.startsWith("- Error: "));
+    expect(line).toBe(expected ? `- Error: ${expected}` : undefined);
+    expect(Buffer.byteLength(line?.slice("- Error: ".length) ?? "")).toBeLessThanOrEqual(200);
+    expect(Buffer.byteLength(prepared.body)).toBeLessThanOrEqual(16_000);
+    expectText(
+      prepared.body,
+      [],
+      /\/private\/customer|config\.json|synthetic-secret|private-host|private-customer-text/u,
+    );
+  },
+);
 
 it("preserves classified destination ownership and recovery without exposing usernames", async () => {
   const redaction = { env: { HOME: "/Users/Fixture Owner" }, stateDir: "/report-test-state" };
@@ -514,6 +591,37 @@ it.each(["step", "plugin-summary"])(
   },
 );
 
+it.each([{ warnings: undefined }, { warnings: [] }, { warnings: ["ECONNRESET"] }])(
+  "projects current step warnings $warnings over recorded report warnings",
+  async ({ warnings }) => {
+    const recordedRun = makeRecordedRun([
+      { step: "warning:post-plugin-doctor", status: "completed", detail: "EACCES" },
+      { step: "warning:post-plugin-doctor:2", status: "completed", detail: "EPERM" },
+      { step: "warning:managed-service", status: "completed", detail: "ENOENT" },
+    ]);
+    const before = structuredClone(recordedRun);
+    const prepared = await report(
+      {
+        steps: [
+          step("post-plugin-doctor", {
+            exitCode: 0,
+            warnings,
+          }),
+          step("verifying"),
+        ],
+      },
+      { recordedRun },
+    );
+    expect(prepared.body).toContain("- Failed phase: verifying\n");
+    expect(prepared.body).toContain("- ENOENT");
+    for (const stale of ["EACCES", "EPERM"]) {
+      expect(prepared.body.includes(`- ${stale}`)).toBe(warnings === undefined);
+    }
+    expect(prepared.body.includes("- ECONNRESET")).toBe(Boolean(warnings?.length));
+    expect(recordedRun).toEqual(before);
+  },
+);
+
 type ReportCase = {
   name: string;
   result?: Partial<UpdateRunResult>;
@@ -626,11 +734,11 @@ it.each`
   ${"reason"} | ${"🦞".repeat(5)}                                                  | ${"🦞".repeat(5)}
   ${"reason"} | ${"build\ncustom-tool private-customer-text\nlinux/arm64"}         | ${"build\n[redacted-command]\nlinux/arm64"}
   ${"reason"} | ${"build\u2028custom-tool private-customer-text\u2028linux/arm64"} | ${"build\u2028[redacted-command]\u2028linux/arm64"}
-  ${"target"} | ${"version 2026.9.1+build.abc"}                                    | ${"version 2026.9.1+build.abc"}
+  ${"target"} | ${"version 2026.9.1-beta.1"}                                       | ${"version 2026.9.1-beta.1"}
   ${"target"} | ${"stable channel"}                                                | ${"stable channel"}
   ${"target"} | ${"extended-stable channel"}                                       | ${"extended-stable channel"}
-  ${"target"} | ${"version private-customer-text"}                                 | ${"[redacted-command]"}
-  ${"target"} | ${"stable channel private-customer-text"}                          | ${"[redacted-command]"}
+  ${"target"} | ${"version private-customer-text"}                                 | ${"[redacted-tag]"}
+  ${"target"} | ${"stable channel private-customer-text"}                          | ${"[redacted-tag]"}
 `("bounds public $field: $value", async ({ field, value, expected }: PublicField) => {
   const prepared = await report(
     { reason: field === "reason" ? value : "build-failed" },
@@ -660,4 +768,85 @@ it("bounds arbitrary arguments across report fields", async () => {
     ["exit 7", "Update mode: npm", "Recovery outcome: not verified"],
     ["private-customer-text"],
   );
+});
+
+it.each([
+  {
+    code: "update-executor-owned",
+    sentence: "Another update executor owns this installation. Run openclaw update status",
+    // The executor admission's refusal (its producer is covered in update-repair-cancellation).
+    error: () => {
+      throw Object.assign(
+        new UpdateCommandRecoveryPendingError(
+          "Another update executor owns this installation. It retains cancelled update custody (owner jdoe-laptop:4242).",
+        ),
+        { code: "update-executor-owned" },
+      );
+    },
+  },
+  {
+    code: "plugin-migration-obligations-changed",
+    sentence: "Plugin migration obligations changed while Doctor was repairing",
+    error: () => {
+      const pending = { pluginId: "acme-crm-sync", reason: "acme", command: "acme" };
+      throw new DeferredPluginMigrationConflictError([pending], {
+        expected: [{ ...pending, pluginId: "acme-billing" }],
+      });
+    },
+  },
+])(
+  "publishes only the throw site's fixed sentence for $code",
+  async ({ code, sentence, error }) => {
+    let thrown: unknown;
+    try {
+      error();
+    } catch (caught) {
+      thrown = caught;
+    }
+    const prepared = await report({
+      steps: [step("update", { failureFacts: [createUpdateErrorFact("update", thrown, {})] })],
+    });
+    expectText(prepared.body, [`(${code})`, `: ${sentence}`], /jdoe|acme/u);
+  },
+);
+
+it("publishes release identities only in the shapes OpenClaw writes", async () => {
+  const prepared = await report(
+    {
+      before: { version: "2026.8.1-acmecorp.internal", sha: "jdoe-laptop" },
+      after: { version: "2026.8.2+buildbox-acme", buildId: "acme-ci-7781" },
+      rollbackOutcome: {
+        status: "failed",
+        reason: "restore failed for jdoe@acme.example on buildbox-acme tenant AcmeBilling",
+      },
+    },
+    { target: "acme-canary" },
+  );
+  expectText(
+    prepared.body,
+    [
+      "Update target: [redacted-tag]",
+      "Before version: [redacted-version]",
+      "Before sha: [redacted-sha]",
+      "After build: [redacted-build]",
+      "Rollback outcome: attempted; failed\n",
+    ],
+    /acme|jdoe|buildbox/iu,
+  );
+});
+
+it("keeps OpenClaw correction releases and Git release tags", async () => {
+  const prepared = await report(
+    {
+      before: { version: "2026.11.10-1", sha: "6ea542fd97e2" },
+      after: { buildId: "2026.11.10-1-release-6ea542fd97e2-2026-11-27T19-00-13.889Z" },
+    },
+    { target: "v2026.11.10" },
+  );
+  expectText(prepared.body, [
+    "Update target: v2026.11.10",
+    "Before version: 2026.11.10-1",
+    "Before sha: 6ea542fd97e2",
+    "After build: 2026.11.10-1-release-6ea542fd97e2-2026-11-27T19-00-13.889Z",
+  ]);
 });

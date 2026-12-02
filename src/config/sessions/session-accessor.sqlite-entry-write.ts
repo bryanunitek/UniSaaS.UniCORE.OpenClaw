@@ -44,13 +44,13 @@ import {
   readSessionActorTransactionState,
   replaceSessionActorStoredEntry,
 } from "./session-actor-transaction.js";
+import { markCanonicalSessionValidationPending } from "./session-canonical-key.js";
 import {
   assertCanonicalSessionEntryLineageWrite,
   assertCanonicalSessionKeyWrite,
   canonicalSessionKeyMigrationRequiredError,
-  markCanonicalSessionValidationPending,
-} from "./session-canonical-key.js";
-import { validateCanonicalSessionRow } from "./session-canonical-row.js";
+  validateCanonicalSessionRow,
+} from "./session-canonical-row.js";
 import { normalizeSessionEntryTimestamp } from "./session-entry-json.js";
 import {
   splitSessionEntrySnapshots,
@@ -84,6 +84,7 @@ type SessionEntryWriteOptions = {
   profileInvolvement?: SessionEntry["profileInvolvement"];
   /** Only the provider review owner may replace a generation-bound pause. */
   providerReviewMutation?: boolean;
+  authoringPresentationMutation?: boolean;
   /** Canonical row revalidated in this write transaction; null proves absence. */
   canonicalPreviousEntry?: SessionEntry | null;
   /** Raw canonical columns from the same transaction, for exact no-op comparison. */

@@ -9,6 +9,7 @@ import type * as EmbeddedAgent from "../../agents/embedded-agent.js";
 import { runEmbeddedAgent } from "../../agents/embedded-agent.js";
 import { subagentRuns } from "../../agents/subagents/registry/subagent-registry-memory.js";
 import {
+  closeSwarmScheduler,
   isSwarmRunActive,
   listSwarmRunReservationIds,
   releaseSwarmRun,
@@ -25,6 +26,7 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { createAgentRuntimeApprovalAuthorityValidator } from "../../gateway/agent-runtime-approval-authority.js";
 import { invalidateOperatorRolePolicy } from "../../gateway/operator-role-policy.js";
 import { createDirectChatContext } from "../../gateway/server-chat.agent-events.test-helpers.js";
+import { createGatewayInstanceRuntime } from "../../gateway/server-instance-runtime.js";
 import { createRequestGatewayMethodRegistry } from "../../gateway/server-methods.js";
 import { GatewayScheduler } from "../../infra/gateway-scheduler.js";
 import {
@@ -55,8 +57,6 @@ import { withReplyDispatcher } from "../dispatch-dispatcher.js";
 import { dispatchInboundMessage } from "../dispatch.js";
 import type { ReplyPayload } from "../types.js";
 import { createReplyAgentDefaults } from "./get-reply-config.test-support.js";
-import { markCompleteReplyConfig } from "./get-reply-fast-path.test-support.js";
-import { getReplyFromConfig } from "./get-reply.js";
 import { resetInboundDedupe } from "./inbound-dedupe.js";
 import { createReplyDispatcher } from "./reply-dispatcher.js";
 
@@ -85,8 +85,6 @@ type Sender = {
   verified?: boolean;
   commandAuthorized?: boolean;
   foreignOperatorAuthority?: true;
-  native?: boolean;
-  direct?: boolean;
 };
 
 type AuthorityChange = "demotion" | "role removal" | "identity unlink";
@@ -163,7 +161,6 @@ async function withChannelCommandPlugin(
       );
       const commands = [
         { name: "review-panel", requireAuth: true, runtimeCapabilities: ["subagents"] },
-        { name: "login", requireAuth: false },
         {
           name: "review-schedule",
           requireAuth: true,
@@ -225,6 +222,15 @@ async function withChannelCommandPlugin(
       await state.writeConfig(cfg);
       setRuntimeConfigSnapshot(cfg);
       await using gatewayResources = new AsyncDisposableStack();
+      if (options.nativeChildren) {
+        const runtime = createGatewayInstanceRuntime({
+          getContext: () => gateway,
+          getMethodRegistry: () => createRequestGatewayMethodRegistry(),
+          isDispatchAvailable: () => true,
+        });
+        gateway.lifecycleRuntime = runtime.lifecycle;
+        gatewayResources.defer(() => runtime.close());
+      }
       const scheduler = new GatewayScheduler();
       gatewayResources.defer(() => scheduler.stop());
       const sdkHost = new LegacyPluginSdkResourceHost();
@@ -250,17 +256,6 @@ async function withChannelCommandPlugin(
             {
               messageId: randomUUID(),
               message: { rawBody: body },
-              ...(sender.native
-                ? {
-                    commandTurn: {
-                      kind: "native" as const,
-                      source: "native" as const,
-                      authorized: sender.commandAuthorized ?? true,
-                      commandName: body.slice(1).split(/\s+/, 1)[0] ?? "",
-                      body,
-                    },
-                  }
-                : {}),
               access: { commands: { authorized: sender.commandAuthorized ?? true } },
             },
           );
@@ -271,10 +266,6 @@ async function withChannelCommandPlugin(
             : undefined;
           if (sender.foreignOperatorAuthority) {
             expect(operatorAuthority).toBeDefined();
-          }
-          if (sender.direct) {
-            const reply = await getReplyFromConfig(ctx, undefined, markCompleteReplyConfig(cfg));
-            return (Array.isArray(reply) ? reply : [reply]).map((payload) => payload?.text);
           }
           const replies: ReplyPayload[] = [];
           const dispatcher = createReplyDispatcher({
@@ -369,6 +360,7 @@ async function withChannelCommandPlugin(
           },
         });
       } finally {
+        await closeSwarmScheduler(resolveGatewayContext);
         for (const blocker of blockers.splice(0)) {
           releaseSwarmRun(blocker);
         }
@@ -449,86 +441,46 @@ describe("plugin command native capabilities through channel ingress", () => {
     },
   );
 
-  it.each([false, true])(
-    "runs a continuing plugin once on the same committed input (native=%s)",
-    async (native) => {
-      await withChannelCommandPlugin(
-        async ({ handler, probe, send, userInputs, userInputKeys }) => {
-          handler.mockImplementation(async (ctx) => {
-            expect(await probe(ctx)).toMatchObject({
-              subagents: true,
-              userInputs: ["/review-panel"],
-            });
-            return { continueAgent: true };
-          });
-          let continuation:
-            | { runId?: string; receiptSessionId?: string; inputsAtRun: unknown[] }
-            | undefined;
-          vi.mocked(runEmbeddedAgent).mockImplementationOnce(async (params) => {
-            continuation = {
-              runId: params.runId,
-              receiptSessionId: params.userTurnTranscriptRecorder?.getAdmissionReceipt()?.sessionId,
-              inputsAtRun: await userInputs(),
-            };
-            return { payloads: [{ text: "Continued." }], meta: { durationMs: 1 } };
-          });
-          expect(await send("/review-panel", { native })).toEqual(["Continued."]);
-          expect(handler).toHaveBeenCalledTimes(1);
-          expect(runEmbeddedAgent).toHaveBeenCalledTimes(1);
-          expect(continuation).toEqual({
-            runId: expect.any(String),
-            receiptSessionId: "channel-parent",
-            inputsAtRun: ["/review-panel"],
-          });
-          expect(await userInputs()).toEqual(["/review-panel"]);
-          expect(await userInputKeys()).toEqual(["channel-user:v1:"]);
-        },
-      );
-    },
-  );
-
-  it("continues a native plugin without caller options", async () => {
-    await withChannelCommandPlugin(async ({ handler, send }) => {
-      handler.mockReturnValue({ continueAgent: true });
-      vi.mocked(runEmbeddedAgent).mockResolvedValue({
-        payloads: [{ text: "Continued without options." }],
-        meta: { durationMs: 1 },
+  it("continues the agent on the same committed user input", async () => {
+    await withChannelCommandPlugin(async ({ handler, probe, send, userInputs, userInputKeys }) => {
+      handler.mockImplementationOnce(async (ctx) => {
+        expect(await probe(ctx)).toMatchObject({
+          subagents: true,
+          userInputs: ["/review-panel"],
+        });
+        return { continueAgent: true, suppressReply: true };
       });
-      expect(await send("/login", { native: true, direct: true })).toEqual([
-        "Continued without options.",
-      ]);
-      expect(handler).toHaveBeenCalledTimes(1);
-      expect(handler.mock.calls[0]?.[0].runtimeContext?.subagents).toBeUndefined();
+      let continuation:
+        | { runId?: string; receiptSessionId?: string; inputsAtRun: unknown[] }
+        | undefined;
+      vi.mocked(runEmbeddedAgent).mockImplementationOnce(async (params) => {
+        continuation = {
+          runId: params.runId,
+          receiptSessionId: params.userTurnTranscriptRecorder?.getAdmissionReceipt()?.sessionId,
+          inputsAtRun: await userInputs(),
+        };
+        return { payloads: [{ text: "Continued." }], meta: { durationMs: 1 } };
+      });
+      expect(await send("/review-panel")).toEqual(["Continued."]);
       expect(runEmbeddedAgent).toHaveBeenCalledTimes(1);
+      expect(continuation).toEqual({
+        runId: expect.any(String),
+        receiptSessionId: "channel-parent",
+        inputsAtRun: ["/review-panel"],
+      });
+      expect(await userInputs()).toEqual(["/review-panel"]);
+      expect(await userInputKeys()).toEqual(["channel-user:v1:"]);
     });
   });
 
-  it.each([false, true])(
-    "keeps terminal plugin login ahead of built-in login (native=%s)",
-    async (native) => {
-      await withChannelCommandPlugin(async ({ handler, send }) => {
-        handler.mockReturnValue({ text: "Plugin login." });
-        expect(await send("/login", { native })).toEqual(["Plugin login."]);
-        expect(handler).toHaveBeenCalledTimes(1);
-        expect(runEmbeddedAgent).not.toHaveBeenCalled();
-      });
-    },
-  );
-
-  it("rechecks the channel operator on every native call and fences the revoked turn", async () => {
+  it("finishes an admitted command after its requester is demoted", async () => {
     await withChannelCommandPlugin(async ({ handler, send, demoteAdmin }) => {
-      let failure: unknown;
-      handler.mockImplementationOnce(async (ctx) => {
-        const native = expectDefined(ctx.runtimeContext?.subagents, "channel command capability");
+      handler.mockImplementationOnce(async () => {
         demoteAdmin();
-        failure = await native.spawn({ requestId: "after-demotion", task: "Review" }).then(
-          () => undefined,
-          (error: unknown) => error,
-        );
-        return { text: "demoted" };
+        return { text: "completed" };
       });
-      expect(await send("/review-panel")).toEqual([]);
-      expect(failure).toEqual(new Error("Channel operator authority changed; send a new request."));
+      expect(await send("/review-panel")).toEqual(["completed"]);
+      expect(readProbe(await send("/review-panel"))).toMatchObject({ subagents: false });
     });
   });
 
@@ -573,9 +525,7 @@ describe("plugin command native capabilities through channel ingress", () => {
   });
 });
 
-describe("channel requester revocation of native children", () => {
-  const revocation = new Error("Channel operator authority changed; send a new request.");
-
+describe("queued native child custody", () => {
   async function queueChild(fixture: Fixture) {
     const capacity = fixture.holdChildCapacity();
     let accepted: { runId: string; childSessionKey: string } | undefined;
@@ -595,31 +545,20 @@ describe("channel requester revocation of native children", () => {
     return { child, capacity };
   }
 
-  async function expectRefused(child: { runId: string; childSessionKey: string }) {
-    await vi.waitFor(
-      () => expect(subagentRuns.get(child.runId)?.execution.status).toBe("terminal"),
-      { timeout: 10_000 },
-    );
-    expect(listSwarmRunReservationIds()).not.toContain(child.runId);
-    expect(subagentRuns.get(child.runId)).toMatchObject({
-      execution: { outcome: { status: "error", error: revocation.message } },
-      endedReason: "subagent-error",
-      completion: { resultText: revocation.message },
-      collectorCompletion: { status: "failed" },
-    });
+  function expectWaiting(child: { runId: string }) {
+    expect(subagentRuns.get(child.runId)?.execution.status).toBe("queued");
+    expect(listSwarmRunReservationIds()).toContain(child.runId);
     expect(runEmbeddedAgent).not.toHaveBeenCalled();
   }
 
   it.each(["demotion", "role removal", "identity unlink"] as const)(
-    "fails a queued child on %s without waiting for capacity",
+    "keeps queued custody after %s until a launch slot is available",
     async (change) => {
       await withChannelCommandPlugin(
         async (fixture) => {
           const { child, capacity } = await queueChild(fixture);
           await fixture.changeAuthority(change);
-          await expectRefused(child);
-          // The lane is still full: revocation, not a launch attempt, settled the child.
-          expect(listSwarmRunReservationIds()).toEqual([expect.stringMatching(/^capacity-/u)]);
+          expectWaiting(child);
           capacity.release();
         },
         { nativeChildren: true },
@@ -627,16 +566,14 @@ describe("channel requester revocation of native children", () => {
     },
   );
 
-  it("refuses a queued child at its launch check when no revocation is published", async () => {
+  it("keeps a queued child waiting after an unannounced role change", async () => {
     await withChannelCommandPlugin(
       async (fixture) => {
         const { child, capacity } = await queueChild(fixture);
         fixture.narrowAdminRoleUnannounced();
-        // Nothing announced the change, so the child is still waiting for its slot.
-        await delay(50);
         capacity.expectQueued(child.runId);
+        expectWaiting(child);
         capacity.release();
-        await expectRefused(child);
       },
       { nativeChildren: true },
     );
@@ -653,9 +590,9 @@ describe("channel requester revocation of native children", () => {
         await delay(50);
         capacity.expectQueued(child.runId);
         expect(subagentRuns.get(child.runId)?.execution.status).toBe("queued");
-        // The subscription stays live for the sender's own later change.
+        // Permission publications do not settle a queued owner's custody.
         await fixture.changeAuthority("demotion");
-        await expectRefused(child);
+        expectWaiting(child);
         capacity.release();
       },
       { nativeChildren: true },

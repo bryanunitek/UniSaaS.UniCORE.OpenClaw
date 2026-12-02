@@ -14,6 +14,7 @@ import {
   retireSessionControllerInput,
   type SessionControllerInput,
 } from "../../sessions/session-controller.mailbox.js";
+import { waitForAgentInputAdmission } from "../../state/agent-database-preparation-context.js";
 import { resolveCommandTurnTargetSessionKey } from "../command-turn-context.js";
 import type { TurnAdoptionLifecycle } from "../get-reply-options.types.js";
 import type { MsgContext } from "../templating.js";
@@ -123,7 +124,12 @@ export async function prepareReplySourceInput(
     return { options: { ...prepared, abortSignal: signal }, created: false };
   }
   signal?.throwIfAborted();
-  options?.operatorAuthority?.assertCurrent();
+  // A fresh FIFO reservation would block the recovery input it is waiting for.
+  const preparation = waitForAgentInputAdmission(agentId, { cfg, sessionKey, signal });
+  if (preparation) {
+    await preparation;
+    signal?.throwIfAborted();
+  }
   const input = reserveSessionControllerSource(sessionKey, {
     sourceTurnId: readChannelSourceTurnId(ctx),
     protocolRunId: options?.runId,
@@ -138,6 +144,9 @@ export async function prepareReplySourceInput(
     adapter: {
       signal,
       authority: options?.operatorAuthority,
+      // The retained person (a scheduled job's captured source, a linked channel sender) may stop
+      // this turn. Hook and session-principal turns carry no operatorAuthority at reservation.
+      initiatingPersonalOperator: options?.operatorAuthority,
     },
   });
   prepared.abortSignal = input.abortSignal;

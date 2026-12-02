@@ -1,10 +1,37 @@
 import { vi } from "vitest";
+import type { GatewayBrowserClient } from "../api/gateway.ts";
 import type { CronCompactJob, CronJob, CronJobsListResult } from "../api/types.ts";
+import { createApplicationConfigCapability } from "../app/config.ts";
 import type { ApplicationContext } from "../app/context.ts";
 import { client as mockClient, createGatewayHarness } from "../app/overlays-access.test-support.ts";
 import { createSidebarAttentionStore } from "../app/sidebar-attention-store.ts";
 import { hiddenScopeUpgradeCapability } from "../test-helpers/application-context.ts";
+import type { SidebarHealthAttention } from "./sidebar-attention-health.ts";
 import { SidebarAttentionStoreOwner } from "./sidebar-attention-store.ts";
+
+export async function readSidebarOpenClawIdAttention(client: GatewayBrowserClient) {
+  const { readSidebarHealthAttention } = await import("./sidebar-attention-health.ts");
+  let latest: SidebarHealthAttention | null = null;
+  readSidebarHealthAttention(
+    client,
+    () => true,
+    true,
+    () => null,
+    null,
+    (attention) => {
+      latest = attention;
+    },
+  );
+  return vi.waitFor(
+    () => {
+      if (!latest?.openClawId) {
+        throw new Error("OpenClaw ID attention has not loaded");
+      }
+      return latest.openClawId;
+    },
+    { interval: 1 },
+  );
+}
 
 export type CompactCronPage = CronJobsListResult<CronCompactJob>;
 
@@ -41,6 +68,14 @@ export function createStore(
   gateway: ApplicationContext["gateway"],
   connectionBootstrap?: ApplicationContext["connectionBootstrap"],
   selection?: ApplicationContext["agentSelection"],
+  config: Pick<
+    ApplicationContext["config"],
+    "current" | "subscribe"
+  > = createApplicationConfigCapability({ resourceBasePath: "" }),
+  overlays = {
+    snapshot: { approvalQueue: [] },
+    subscribe: () => () => undefined,
+  } as unknown as ApplicationContext["overlays"],
 ) {
   const agentSelection =
     selection ??
@@ -50,15 +85,13 @@ export function createStore(
     } as unknown as ApplicationContext["agentSelection"]);
   return createSidebarAttentionStore({
     gateway,
+    config,
     agentSelection,
     agents: {
       state: { agentsList: null },
       subscribe: () => () => undefined,
     } as unknown as ApplicationContext["agents"],
-    overlays: {
-      snapshot: { approvalQueue: [] },
-      subscribe: () => () => undefined,
-    } as unknown as ApplicationContext["overlays"],
+    overlays,
     scopeUpgrade: hiddenScopeUpgradeCapability,
     connectionBootstrap,
   });

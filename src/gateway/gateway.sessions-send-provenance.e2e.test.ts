@@ -594,7 +594,8 @@ async function verifyCrossHumanAdmission(
   allowCollaborativeSteering: boolean | undefined,
   conversation: "same" | "different" = "same",
 ) {
-  const collaborative = allowCollaborativeSteering !== false && conversation === "same";
+  const collaborationEnabled = allowCollaborativeSteering ?? true;
+  const collaborative = collaborationEnabled && conversation === "same";
   const id = `mixed_human_${conversation === "same" ? (allowCollaborativeSteering ?? "default") : "foreign"}`;
   const scenario = createScenario(
     {
@@ -625,13 +626,8 @@ async function verifyCrossHumanAdmission(
       agentId: "deployment",
     });
   }
-  await configureProofCollaboration(
-    allowCollaborativeSteering,
-    allowCollaborativeSteering !== false,
-  );
-  expect(getRuntimeConfig().messages?.queue?.allowCollaborativeSteering).toBe(
-    allowCollaborativeSteering ?? true,
-  );
+  await configureProofCollaboration(allowCollaborativeSteering, collaborationEnabled);
+  expect(getRuntimeConfig().messages?.queue?.allowCollaborativeSteering).toBe(collaborationEnabled);
   running.alice = runHuman(scenario, "alice", scenario.incumbentPrompt, "steer", signal).then(
     (result) => {
       scenario.incumbentCompleted = true;
@@ -657,7 +653,7 @@ async function verifyCrossHumanAdmission(
     // The receipt waits for transcript commitment, which needs Alice's held
     // tool to finish. Observe real admission before releasing that tool.
     await steering.waitForAdmission(running.bob, signal);
-  } else if (allowCollaborativeSteering === false) {
+  } else if (!collaborationEnabled) {
     expect(await running.bob).toMatchObject({ collaborativeSteeringRefused: true });
     expect(scenario.sourceRequests).toEqual([]);
     expect(scenario.incumbentCompleted).toBe(false);
@@ -667,11 +663,10 @@ async function verifyCrossHumanAdmission(
   } else {
     expect((await running.bob).deferredToActiveRun).toBe("followup");
   }
-  // Automatic fallback is quiet; only the explicit /followup path acknowledges queueing.
-  const expectedReplies =
-    allowCollaborativeSteering === false
-      ? [STEERING_REFUSED_REPLY, FOLLOWUP_REPLY].map((text) => ({ sender: "bob", text }))
-      : [];
+  // A foreign conversation falls back to a separate turn without a command receipt.
+  const expectedReplies = collaborationEnabled
+    ? []
+    : [STEERING_REFUSED_REPLY, FOLLOWUP_REPLY].map((text) => ({ sender: "bob", text }));
   expect(humanReplies.slice(firstReply).filter((reply) => reply.sender === "bob")).toEqual(
     expectedReplies,
   );

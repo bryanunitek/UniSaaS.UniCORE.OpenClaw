@@ -1,9 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { expectDefined } from "@openclaw/normalization-core";
+import * as cjk from "@openclaw/normalization-core/cjk-chars";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { Type } from "typebox";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createSolidPngBuffer } from "../../../../test/helpers/image-fixtures.js";
 import { createDeferred } from "../../../../test/helpers/promise.js";
 import { useAutoCleanupTempDirTracker } from "../../../../test/helpers/temp-dir.js";
@@ -16,6 +17,8 @@ import {
   resolveAdmittedRunActiveAssertion,
 } from "../../admitted-run-context.js";
 import type { AgentRunAttemptTerminal } from "../../agent-run-terminal-outcome.js";
+import { prepareHarnessContextEnginePrompt } from "../../harness/context-engine-lifecycle.js";
+import { createContextEngine } from "../../harness/context-engine-lifecycle.test-support.js";
 import { guardSessionManager } from "../../session-tool-result-guard-wrapper.js";
 import {
   createAssistant,
@@ -25,7 +28,7 @@ import {
   streamMocks,
   testModel,
 } from "../../sessions/agent-session-loop-correctness.test-support.js";
-import type { CompactionRequestBudget } from "../../sessions/compaction/request-budget.types.js";
+import type { CompactionRequestBudget } from "../../sessions/compaction/preparation.types.js";
 import { estimateCompactionHistoryTokens } from "../../sessions/context-token-pressure.js";
 import { SessionManager } from "../../sessions/session-manager.js";
 import { SettingsManager } from "../../sessions/settings-manager.js";
@@ -82,10 +85,52 @@ afterEach(() => {
     "phase-context-replay",
     "phase-system-update",
     "phase-finalization",
+    "phase-server-threshold",
   ]);
 });
 
 describe("runEmbeddedAttemptPromptPhase", () => {
+  it.each(["", "Required engine instructions. 中文。"])(
+    "reuses assembly pressure through foreground preparation (%s)",
+    async (systemPromptAddition) => {
+      const fixture = createFixture({ pendingImageCount: 0 });
+      const scan = vi.spyOn(cjk, "estimateStringTokenPressure");
+      onTestFinished(() => scan.mockRestore());
+      const systemPrompt = "Required instructions. 中文。".repeat(1000);
+      const warn = vi.fn();
+      const prepared = await prepareHarnessContextEnginePrompt({
+        sessionId: "pressure-carry",
+        modelId: "synthetic",
+        promptBudget: { contextTokens: 100_000, reserveTokens: 77, systemPrompt, prompt: "hello" },
+        messages: [],
+        contextEngine: createContextEngine({
+          info: { id: "legacy", name: "Synthetic assembly" },
+          assemble: async () => ({ messages: [], estimatedTokens: 0, systemPromptAddition }),
+        }),
+        repairToolUseResultPairing: false,
+        isOpenAIResponsesApi: false,
+        warn,
+      });
+      expect(warn).not.toHaveBeenCalled();
+      if (systemPromptAddition) {
+        expect(prepared.systemPrompt).toContain(systemPromptAddition);
+      }
+      fixture.input.preparedStreamRuntime.history = prepared;
+      fixture.input.prepared.sessionRuntime.state.systemPromptText = prepared.systemPrompt;
+      const context = mocks.preparePromptContext();
+      mocks.preparePromptContext.mockReturnValue({
+        ...context,
+        systemPromptForHook: prepared.systemPrompt,
+      });
+      await runEmbeddedAttemptPromptPhase(fixture.input, fixture.promptState);
+      expect(mocks.handlePromptError.mock.calls.map(([input]) => input.error)).toEqual([]);
+      expect(mocks.submitPrompt).toHaveBeenCalledOnce();
+      expect(scan.mock.calls.filter(([text]) => text === systemPrompt)).toHaveLength(1);
+      if (systemPromptAddition) {
+        expect(scan.mock.calls.filter(([text]) => text === prepared.systemPrompt)).toHaveLength(1);
+      }
+    },
+  );
   it.each([false, true])(
     "gates prepared prompt-path images before inference (block: %s)",
     async (block) => {
@@ -182,6 +227,80 @@ describe("runEmbeddedAttemptPromptPhase", () => {
     expect(mocks.submitPrompt).toHaveBeenCalledTimes(1);
     expect(write).not.toHaveBeenCalled();
     expect(manager.buildSessionContext().messages).toEqual([]);
+  });
+
+  it.each([
+    { name: "direct", enabled: true, supportsStore: true, proxy: false, clientCompacts: false },
+    { name: "disabled", enabled: false, supportsStore: true, proxy: false, clientCompacts: true },
+    { name: "no store", enabled: true, supportsStore: false, proxy: false, clientCompacts: true },
+    { name: "proxy", enabled: true, supportsStore: true, proxy: true, clientCompacts: true },
+  ])("preserves Responses threshold ownership ($name)", async (test) => {
+    const fixture = createFixture({ pendingImageCount: 0 });
+    const model = {
+      ...testModel,
+      provider: "openai",
+      baseUrl: test.proxy ? "https://example.test/v1" : "https://api.openai.com/v1",
+      contextWindow: 1_000_000,
+      compat: { supportsStore: test.supportsStore },
+    };
+    const { session, settingsManager, sessionManager } = await createTestSession({
+      model,
+      settingsManager: SettingsManager.inMemory({
+        compaction: { enabled: true, reserveTokens: 20_000 },
+        retry: { enabled: false },
+      }),
+    });
+    let clientCompactions = 0;
+    session.subscribe((event) => {
+      if (event.type === "compaction_start") {
+        clientCompactions += 1;
+      }
+    });
+    const runtime = fixture.input.prepared.sessionRuntime;
+    runtime.agentSession.activeSession = session;
+    runtime.agentSession.settingsManager = settingsManager;
+    runtime.sessionManager = sessionManager;
+    using promptStateLease = retainEmbeddedSessionPromptState("phase-server-threshold");
+    runtime.sessionPromptState = promptStateLease.state;
+    runtime.toolResultPromptProjectionState = promptStateLease.state.toolResults;
+    runtime.state.systemPromptText = session.systemPrompt;
+    runtime.transport.compactionReplayEnabled = true;
+    runtime.transport.effectiveExtraParams = {
+      responsesServerCompaction: test.enabled,
+      responsesCompactThreshold: 900_000,
+    };
+    Object.assign(fixture.input.attempt, {
+      model,
+      provider: model.provider,
+      modelId: model.id,
+      config: {},
+      sessionId: "phase-server-threshold",
+    });
+    fixture.input.preparedStreamRuntime.promptActiveSession = (prompt, options) =>
+      session.prompt(prompt, options);
+    const context = expectDefined(mocks.preparePromptContext.getMockImplementation(), "context");
+    mocks.preparePromptContext.mockImplementation(() => ({
+      ...context(),
+      contextTokenBudget: model.contextWindow,
+      runtimeContextMessageForCurrentTurn: buildRuntimeContextCustomMessage("Runtime facts"),
+      systemPromptForHook: session.systemPrompt,
+    }));
+    const { submitEmbeddedAttemptPrompt } = await vi.importActual<
+      typeof import("./attempt-prompt-submit.js")
+    >("./attempt-prompt-submit.js");
+    mocks.submitPrompt.mockImplementation(submitEmbeddedAttemptPrompt);
+    streamMocks.streamSimple.mockImplementation((requestModel: Model) =>
+      createAssistantResultStream(createAssistant(requestModel, "Done.", "stop", 870_000)),
+    );
+
+    await runEmbeddedAttemptPromptPhase(fixture.input, fixture.promptState);
+
+    expect(mocks.handlePromptError.mock.calls.map(([input]) => input.error)).toEqual([]);
+    expect(session.messages.filter((message) => message.role === "assistant")).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ stopReason: "error" })]),
+    );
+    expect(streamMocks.streamSimple).toHaveBeenCalledOnce();
+    expect(clientCompactions > 0).toBe(test.clientCompacts);
   });
 
   it("reuses the attempt during context assembly", async () => {
@@ -560,13 +679,12 @@ describe("runEmbeddedAttemptPromptPhase", () => {
       });
       mocks.submitPrompt.mockImplementation(async (submission: PromptSubmissionCall) => {
         expect(submission.compactionRequestBudget).toBe(budgets[0]);
-        const model = fixture.input.attempt.model;
         const context = {
           systemPrompt: "Current foreground context. ".repeat(200),
           messages: [],
           tools: [{ ...tool, description: "Complete schema guidance. ".repeat(100) }],
         };
-        await activeSession.agent.streamFn(model, context);
+        submission.prepareRequestTokenPressure!(context);
         expect(budgets).toHaveLength(2);
         expect(budgets[1]).toMatchObject({
           contextWindow: 32_000,
@@ -576,16 +694,18 @@ describe("runEmbeddedAttemptPromptPhase", () => {
         expect(budgets[1]?.fixedTokens).toBeGreaterThan(budgets[0]?.fixedTokens ?? 0);
         expect(budgets[1]?.pendingUserIdempotencyKey).toBeUndefined();
         compacting = true;
-        await activeSession.agent.streamFn(
-          { ...model, contextWindow: 200_000 },
-          { systemPrompt: "Separate summarizer", messages: [], tools: [] },
-        );
+        submission.prepareRequestTokenPressure!({
+          systemPrompt: "Separate summarizer",
+          messages: [],
+          tools: [],
+        });
         expect(budgets).toHaveLength(2);
         compacting = false;
       });
 
       await runEmbeddedAttemptPromptPhase(fixture.input, fixture.promptState);
 
+      expect(mocks.handlePromptError.mock.calls.map(([input]) => input.error)).toEqual([]);
       expect(fixture.readState().promptError).toBeNull();
     },
   );
@@ -623,7 +743,9 @@ describe("runEmbeddedAttemptPromptPhase", () => {
       expect(mocks.submitPrompt).not.toHaveBeenCalled();
       expect(mocks.handlePromptError).toHaveBeenCalledWith(
         expect.objectContaining({
-          error: expect.objectContaining({ message: "admitted run authority is no longer active" }),
+          error: expect.objectContaining({
+            message: "This agent run is no longer active. Start a new turn to retry.",
+          }),
         }),
       );
     } finally {

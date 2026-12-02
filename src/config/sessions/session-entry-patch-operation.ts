@@ -1,4 +1,5 @@
 import { isSubagentSessionRow } from "../../shared/session-list-visibility.js";
+import type { SkillLibraryAuthoringPresentation } from "../../skills/library/authoring-presentation.js";
 import type { SessionActivitySummary } from "./activity-summary.js";
 import {
   projectAmbientTranscriptWatermark,
@@ -63,12 +64,20 @@ export type SessionEntryBookkeepingReducer =
 /** Closed internal operations; arbitrary updater callbacks retain prepare/CAS. */
 type SessionEntryPatchStep = (
   | { kind: "fields"; patch: Partial<SessionEntry> }
+  | {
+      kind: "writer-claim";
+      expected: Pick<SessionEntry, "sessionId" | "lifecycleRevision">;
+      runId: string;
+      presentation?: SkillLibraryAuthoringPresentation;
+    }
   | { kind: "writer-revoke"; runId: string; terminalAtMs?: number }
   | {
       kind: "cron-session";
       sessionKey: string;
       initial?: SessionEntry;
       next: SessionEntry;
+      /** Final run accounting supersedes its own provider-boundary snapshots. */
+      contextTotalsAccounted?: true;
       creation: ReturnType<typeof buildSessionCreationStamp>;
     }
   | {
@@ -76,6 +85,8 @@ type SessionEntryPatchStep = (
       sessionKey: string;
       source: SessionEntry;
       continuation: NonNullable<SessionEntry["cronRunContinuation"]>;
+      /** The occurrence's admitted parent; absence clears a row's earlier receipt. */
+      scheduledMemoryParent?: SessionEntry["scheduledMemoryParent"];
       create: boolean;
       creation: ReturnType<typeof buildSessionCreationStamp>;
       thinkingLevel?: string;
@@ -121,6 +132,8 @@ export type SessionEntryPatchOperation =
   | SessionEntryPatchStep
   | { kind: "compound"; operations: readonly SessionEntryPatchStep[] };
 
+type SessionEntryPatchWriteIntent = { authoringPresentationMutation?: true };
+
 /** Shared by ordinary cron writes and the atomic reset-boundary owner. */
 export function projectCronSessionEntry(
   operation: Extract<SessionEntryPatchOperation, { kind: "cron-session" }>,
@@ -133,15 +146,25 @@ export function projectCronSessionEntry(
   ) {
     throw createSessionWorkStartChangedError(operation.sessionKey);
   }
-  return current && initial
-    ? mergeSessionSnapshotChanges({ initial, next, current })
-    : { ...next, ...(!current ? operation.creation : {}) };
+  const merged =
+    current && initial
+      ? mergeSessionSnapshotChanges({ initial, next, current })
+      : { ...next, ...(!current ? operation.creation : {}) };
+  return operation.contextTotalsAccounted
+    ? {
+        ...merged,
+        totalTokens: next.totalTokens,
+        totalTokensFresh: next.totalTokensFresh,
+        totalTokensVersion: next.totalTokensVersion,
+      }
+    : merged;
 }
 
 /** Each reducer observes its predecessor's postimage; callers persist only the result. */
 export function projectSessionEntryPatch(
   params: Omit<Parameters<typeof mergeSessionEntryPatch>[0], "patch"> & {
     operation: SessionEntryPatchOperation;
+    writeIntent?: SessionEntryPatchWriteIntent;
     onLifecycleProjection?: (effects: SessionLifecyclePatchEffects | undefined) => void;
   },
 ): SessionEntry | undefined {
@@ -159,6 +182,9 @@ export function projectSessionEntryPatch(
     );
     if (patch === null) {
       continue;
+    }
+    if (params.writeIntent && operation.kind === "writer-claim" && operation.presentation) {
+      params.writeIntent.authoringPresentationMutation = true;
     }
     next = mergeSessionEntryPatch({ ...params, existing, writeBase, patch });
     if (next) {
@@ -228,6 +254,18 @@ export function reduceSessionEntryPatch(
     return null;
   }
   switch (operation.kind) {
+    case "writer-claim": {
+      const patch: Partial<SessionEntry> = { activeWriterRunId: operation.runId };
+      if (operation.presentation && !entry.incognito) {
+        patch.skillLibraryAuthoringPresentation = {
+          sessionId: entry.sessionId,
+          lifecycleRevision: entry.lifecycleRevision ?? null,
+          defaultTarget: operation.presentation.defaultTarget,
+          multipleProfiles: operation.presentation.multipleProfiles,
+        };
+      }
+      return patch;
+    }
     case "writer-revoke":
       return {
         activeWriterRunId: undefined,
@@ -279,6 +317,8 @@ export function reduceSessionEntryPatch(
         claudeCliSessionId: source.claudeCliSessionId,
         ...(!existingEntry ? operation.creation : {}),
         ...(operation.thinkingLevel ? { thinkingLevel: operation.thinkingLevel } : {}),
+        // Only this cron-owned write sets the receipt; the copied source row never carries one.
+        scheduledMemoryParent: operation.scheduledMemoryParent,
         cronRunContinuation: continuation,
       };
     }

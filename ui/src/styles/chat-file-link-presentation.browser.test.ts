@@ -1,5 +1,6 @@
 import type { Locator, Page } from "playwright";
 import { beforeAll, expect, it } from "vitest";
+import { readStyleSheet } from "../../../test/helpers/ui-style-fixtures.js";
 import { readStyles, styleDocument, styleFixture } from "./style-fixture.test-support.ts";
 
 const fixture = styleFixture("chat-file-link-presentation-");
@@ -18,15 +19,24 @@ const CHIP_PROPERTIES = [
   "color",
 ] as const;
 
-// Match styles/chat.ts: sidebar-markdown must load after chat/text.
+// Match styles/chat.ts: sidebar-markdown must load after chat/text. This file://
+// fixture has no Vite asset server, so embed the same SVGs as the relative URLs.
+const chatStyles = readStyles(
+  "styles/base",
+  "styles/chat/startup-layout",
+  "styles/chat/text",
+  "styles/sidebar-markdown",
+).replaceAll(
+  /url\("\.\.\/\.\.\/assets\/markdown-masks\/([\w-]+\.svg)\?no-inline"\)/gu,
+  (_, file: string) => {
+    const svg = readStyleSheet("ui/src/assets/markdown-masks/" + file);
+    return 'url("data:image/svg+xml,' + encodeURIComponent(svg) + '")';
+  },
+);
+
 function chatDocument(body: string, theme: "dark" | "light") {
   return styleDocument(
-    readStyles(
-      "styles/base",
-      "styles/chat/startup-layout",
-      "styles/chat/text",
-      "styles/sidebar-markdown",
-    ),
+    chatStyles,
     body,
     theme === "light" ? 'data-theme="light" data-theme-mode="light"' : 'data-theme="dark"',
   );
@@ -239,8 +249,8 @@ fixture.describe("chat file link presentation", () => {
     "leaves the chip on code spans that are not file links in %s",
     (themeMode) => {
       const { fromText, plainCode } = observation(themeMode).presentation;
+      // The fill alone is the chip; neither span is outlined.
       expect(plainCode.backgroundColor).not.toBe(fromText.backgroundColor);
-      expect(plainCode.borderTopWidth).not.toBe("0px");
       expect(fromText).toMatchObject({
         borderTopWidth: "0px",
         backgroundColor: "rgba(0, 0, 0, 0)",
@@ -429,6 +439,63 @@ fixture.describe("chat GitHub link presentation", () => {
           .evaluate((element) => getComputedStyle(element, "::before").maskImage);
         expect(new Set([...masks, genericMask]).size).toBe(3);
       });
+    },
+  );
+});
+
+const HEADING_LINKS = `
+  <a class="markdown-file-link" data-file-kind="code" data-file-path="src/app.ts">app.ts:366</a>
+  <a class="markdown-github-link markdown-github-item" data-github-kind="pull" href="https://github.com/openclaw/openclaw/pull/1">openclaw/openclaw#1</a>
+  <a class="markdown-github-link" href="https://github.com/openclaw">github.com/openclaw</a>
+  <a href="https://example.com"><img class="markdown-link-favicon is-loaded" width="16" height="16" alt="">example</a>
+`;
+
+const headingMarkup = [`<div class="chat-text">`, `<div class="sidebar-markdown">`]
+  .map(
+    (open) =>
+      `${open}<h2 class="in-heading">${HEADING_LINKS}</h2><h3 class="in-body">${HEADING_LINKS}</h3><p class="in-body">${HEADING_LINKS}</p></div>`,
+  )
+  .join("");
+
+fixture.describe("chat heading link presentation", () => {
+  it.each(["light", "dark"] as const)(
+    "paints link marks in body text and small headings but not in h1/h2 in %s",
+    async (themeMode) => {
+      await fixture.withPage(
+        `heading-${themeMode}`,
+        chatDocument(headingMarkup, themeMode),
+        async (page) => {
+          const paint = (selector: string) =>
+            page.locator(selector).evaluateAll((elements) =>
+              elements.map((element) => {
+                const style = getComputedStyle(element);
+                const before = getComputedStyle(element, "::before");
+                const favicon = element.querySelector(".markdown-link-favicon");
+                return {
+                  markPainted: before.display !== "none" && before.content !== "none",
+                  faviconShown: favicon ? getComputedStyle(favicon).display !== "none" : null,
+                  paddingLeft: style.paddingLeft,
+                  paddingRight: style.paddingRight,
+                };
+              }),
+            );
+          const inHeading = await paint(".in-heading > a");
+          const inBody = await paint(".in-body > a");
+          expect(inHeading).toHaveLength(8);
+          for (const link of inHeading) {
+            expect(link.markPainted).toBe(false);
+            expect(link.faviconShown).not.toBe(true);
+            // No icon reserve: plain links sit flush; chips keep symmetric padding.
+            expect(link.paddingLeft).toBe(link.paddingRight);
+          }
+          // h3 and body links are untouched: every decorated anchor still paints its
+          // mark (GitHub marks are bubble-only, so the Detail Panel paints only file
+          // marks): 3 + 1 per block, two blocks per renderer.
+          expect(inBody).toHaveLength(16);
+          expect(inBody.filter((link) => link.markPainted)).toHaveLength(8);
+          expect(inBody.filter((link) => link.faviconShown)).toHaveLength(4);
+        },
+      );
     },
   );
 });

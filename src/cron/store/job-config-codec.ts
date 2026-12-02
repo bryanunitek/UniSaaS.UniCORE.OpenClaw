@@ -3,6 +3,7 @@ import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { hashCronJobDefinition } from "../definition-hash.js";
 import { PLUGIN_COMMAND_SCHEDULE_MESSAGE } from "../plugin-command-schedule.types.js";
 import { stripCronPinnedExecGrant } from "../scheduled-tool-policy.js";
+import { decodeCronStreamOperatorSource } from "../stream-operator-source.js";
 import { parseCronStreamSandboxTarget } from "../stream-sandbox-target.js";
 import type { CronStoredJob, CronStoreFile } from "../types.js";
 import {
@@ -14,6 +15,7 @@ import {
 export function stripJobRuntimeFields(job: CronStoreFile["jobs"][number]): Record<string, unknown> {
   const {
     streamSandbox: rawStreamSandbox,
+    streamOperatorSource: rawStreamOperatorSource,
     runtimeAuthority: _runtimeAuthority,
     runtimeAuthorityRecoveryRequired: _runtimeAuthorityRecoveryRequired,
     state: _state,
@@ -43,11 +45,27 @@ export function stripJobRuntimeFields(job: CronStoreFile["jobs"][number]): Recor
   // Runtime state and authority have separate owners; JSON is canonical for config.
   return {
     ...rest,
+    ...(rawStreamOperatorSource !== undefined
+      ? { streamOperatorSource: decodeCronStreamOperatorSource(rawStreamOperatorSource) }
+      : {}),
     ...(streamSandbox
       ? { streamSandbox, schedule: { ...job.schedule, kind: "sandbox-stream" } }
       : {}),
     ...(payload && storedToolsAllow
       ? { payload: { ...payload, toolsAllow: storedToolsAllow } }
+      : {}),
+    // Follow the command-schedule envelope: older readers quarantine an unknown kind
+    // instead of silently running an Access-constrained job with inherited Access.
+    ...(rest.cyberAccessProgram !== undefined &&
+    payload?.kind === "agentTurn" &&
+    rest.pluginCommand === undefined
+      ? {
+          payload: {
+            ...payload,
+            ...(storedToolsAllow ? { toolsAllow: storedToolsAllow } : {}),
+            kind: "accessAgentTurn",
+          },
+        }
       : {}),
     // Hosts without command schedules quarantine this unknown kind as invalid-payload. A
     // persisted agentTurn would instead run there as an unbounded ordinary model prompt.
@@ -68,7 +86,13 @@ export function resolveCronJobGrantDefinitionRevision(job: CronStoredJob): strin
   if (!storedDefinition) {
     throw new Error(`Cannot canonicalize cron job ${job.id} for grant revision`);
   }
-  const { enabled: _enabled, state: _state, ...definition } = storedDefinition;
+  const {
+    enabled: _enabled,
+    state: _state,
+    ownerProfileId: _ownerProfileId,
+    ownerTransferPending: _ownerTransferPending,
+    ...definition
+  } = storedDefinition;
   return hashCronJobDefinition(definition);
 }
 
@@ -81,8 +105,14 @@ export function decodeStoredCronJobConfig(
   const streamSandbox = parseCronStreamSandboxTarget(jobJson.streamSandbox);
   return {
     ...decodeDeliveryConfig(jobJson),
+    ...(jobJson.streamOperatorSource !== undefined
+      ? { streamOperatorSource: decodeCronStreamOperatorSource(jobJson.streamOperatorSource) }
+      : {}),
     ...(schedule?.kind === "sandbox-stream" && streamSandbox
       ? { schedule: { ...schedule, kind: "stream" }, streamSandbox }
+      : {}),
+    ...(payload?.kind === "accessAgentTurn" && jobJson.cyberAccessProgram !== undefined
+      ? { payload: { ...payload, kind: "agentTurn" } }
       : {}),
     // Only the private envelope selects the reserved runner; without it the row stays invalid.
     ...(payload?.kind === "pluginCommand" && isRecord(jobJson.pluginCommand)
@@ -95,4 +125,22 @@ export function decodeStoredCronJobConfig(
         }
       : {}),
   };
+}
+
+/** Keep legacy creator authority in the runtime projection until Doctor persists the owner. */
+export function decodeRuntimeCronJobConfig(
+  jobJson: Record<string, unknown>,
+): Record<string, unknown> {
+  const config = decodeStoredCronJobConfig(jobJson);
+  const actor = isRecord(config.createdActor) ? config.createdActor : undefined;
+  if (
+    config.ownerProfileId == null &&
+    actor?.type === "human" &&
+    actor.source === "profile" &&
+    typeof actor.id === "string" &&
+    actor.id.trim()
+  ) {
+    config.ownerProfileId = actor.id;
+  }
+  return config;
 }

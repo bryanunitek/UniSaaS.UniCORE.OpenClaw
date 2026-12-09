@@ -34,7 +34,7 @@ const qaLabFiles = [
   "extensions/qa-lab/src/control-ui-openclaw-delegation.real-gateway.e2e.test.ts",
 ] as const;
 const serialGatewayFiles =
-  `browser-pair-code browser-talk-end-detach chat-github-tool-surface chat-provider-failure-cause chat-send-leaf-ancestor chat-steer-deferred-custody chat-steer-send-now chat-yield-pending-reply deepseek-search desktop-resize gateway-fresh-visit guest-owner-filter labs-graduation plugin-inline-view session-management.new-nested theme-startup template-upload`
+  `browser-pair-code browser-talk-end-detach chat-github-tool-surface chat-provider-failure-cause chat-send-leaf-ancestor chat-steer-deferred-custody chat-stop-external-run chat-steer-send-now chat-yield-pending-reply deepseek-search desktop-resize gateway-fresh-visit guest-owner-filter labs-graduation plugin-inline-view session-management.new-nested theme-startup template-upload`
     .split(/\s+/u)
     .concat(
       "required-human-action",
@@ -420,6 +420,9 @@ describe("Control UI E2E resource ownership", () => {
       )
       .toSorted();
     expectInventory(result, inventory);
+    expect(result.files).toContainEqual(
+      expect.objectContaining({ file: "ui/src/e2e/chat-scroll-tool-rows.e2e.test.ts", phase: 1 }),
+    );
     // These HTTP/plugin fixtures share the invocation's native worker build.
     const workerBorrowers = new Set([
       "ui/src/e2e/post-deploy-session-entry.e2e.test.ts",

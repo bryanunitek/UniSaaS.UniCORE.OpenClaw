@@ -35,6 +35,7 @@ import {
   sessionDeliveryOrigin,
 } from "../../utils/delivery-context.read.js";
 import type { ReplyPayload } from "../reply-payload.js";
+import { readChannelOperatorRefusal } from "../requester-profile.js";
 import type { RuntimeMsgContext as MsgContext } from "../templating.js";
 import { normalizeThinkLevel } from "../thinking.js";
 import { finishCommandTurn } from "./command-turn-completion.js";
@@ -52,7 +53,6 @@ import {
   applyLinkUnderstandingIfNeeded,
   canReadReplyAttachmentPaths,
   applyMediaUnderstandingIfNeeded,
-  hasExplicitAudioUnderstandingConfig,
   hasLinkCandidate,
   resolveReplyAgentScope,
 } from "./get-reply-preprocessing.js";
@@ -64,11 +64,7 @@ import {
   type InternalGetReplyOptions,
 } from "./get-reply.types.js";
 import { finalizeInboundContext } from "./inbound-context.js";
-import {
-  hasInboundAudio,
-  hasInboundMedia,
-  hasInboundMediaForUnderstanding,
-} from "./inbound-media.js";
+import { hasInboundMedia, hasInboundMediaForUnderstanding } from "./inbound-media.js";
 import { emitPreAgentMessageHooks } from "./message-preprocess-hooks.js";
 import { createModelSelectionState, resolveTurnModelSelection } from "./model-selection.js";
 import { getPreparedReplyDispatchRuntime } from "./prepared-reply-dispatch-context.js";
@@ -109,6 +105,12 @@ async function resolveReplyFromConfig(
   configOverride: OpenClawConfig | undefined,
   baseline: ReplyDiffBaseline,
 ): Promise<ReplyPayload | ReplyPayload[] | undefined> {
+  const operatorRefusal = readChannelOperatorRefusal(ctx);
+  if (operatorRefusal) {
+    return operatorRefusal.text === undefined
+      ? undefined
+      : { text: operatorRefusal.text, isError: true };
+  }
   let opts = prepareInternalGetReplyOptions(options, ctx);
   const isFastTestEnv = isFastTestRuntimeEnv();
   const preparedReplyDispatchRuntime = configOverride
@@ -418,19 +420,14 @@ async function resolveReplyFromConfig(
       const mediaResult = await traceGetReplyPhase("reply.apply_media_understanding", () =>
         applyMediaUnderstandingIfNeeded({
           ctx: finalized,
+          recordAudioApiKeyFailures:
+            optsWithSkillFilter?.userTurnTranscriptRecorder?.recordAudioApiKeyFailures,
           ...workspaceContext,
           activeModel: resolveActiveMediaModel(provider, model, preparedModelCatalog?.entries),
           // Cache and classify now; the final provider and owner policy are
           // resolved later, immediately before the embedded turn starts.
           selfServeLocalPaths: false,
-          ...(utilityModelSelectionLocked
-            ? {
-                processingMode:
-                  hasInboundAudio(finalized) && hasExplicitAudioUnderstandingConfig(cfg)
-                    ? ("audio-and-files" as const)
-                    : ("files-only" as const),
-              }
-            : {}),
+          restrictToConfiguredAudio: utilityModelSelectionLocked,
         }),
       );
       extractedFileImages = mediaResult?.extractedFileImages;
@@ -665,6 +662,18 @@ async function resolveReplyFromConfig(
     ) {
       provider = resolvedChannelModelOverride.ref.provider;
       model = resolvedChannelModelOverride.ref.model;
+    }
+    // An event turn continues on its producing run's model where only the agent default applied.
+    const producingRunModel = opts?.internalEventExecution?.producingRunModel;
+    if (
+      producingRunModel &&
+      !sessionModelSelectionLocked &&
+      !hasResolvedTurnModelOverride &&
+      !hasEffectiveStoredModelOverride &&
+      !resolvedChannelModelOverride
+    ) {
+      provider = producingRunModel.provider;
+      model = producingRunModel.model;
     }
 
     const conversation =
@@ -972,4 +981,3 @@ async function resolveReplyFromConfig(
     }
   }
 }
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

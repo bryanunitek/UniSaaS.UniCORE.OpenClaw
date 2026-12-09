@@ -298,7 +298,7 @@ export async function runDaemonStart(opts: DaemonLifecycleOptions = {}) {
     },
     postStartCheck: async ({ fail, warnings }) => {
       const { deadlineMs } = resolveGatewayStartupTiming();
-      const port = expectedPort ?? context.port;
+      const { port } = context;
       const deadlineAt = performance.now() + deadlineMs;
       const attempts = Math.ceil(deadlineMs / DEFAULT_RESTART_HEALTH_DELAY_MS);
       const healthDeadline = createGatewayRestartDeadline({
@@ -488,7 +488,12 @@ export async function runDaemonRestart(opts: DaemonLifecycleOptions = {}): Promi
     restartOwnedProcess: preserveDefinition
       ? undefined
       : async () => {
-          const owner = readGatewayOwnerLease();
+          const owner =
+            process.env.OPENCLAW_UPDATE_IN_PROGRESS === "1"
+              ? await (
+                  await import("./service-start-maintenance.js")
+                ).readServiceStartupState(readGatewayOwnerLease, "repair")
+              : readGatewayOwnerLease();
           if (!owner || owner.state === "dead" || owner.mode !== "foreground") {
             return null;
           }

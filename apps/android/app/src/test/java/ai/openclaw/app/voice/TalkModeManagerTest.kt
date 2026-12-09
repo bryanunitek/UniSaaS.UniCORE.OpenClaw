@@ -6,6 +6,7 @@ import ai.openclaw.app.SecurePrefs
 import ai.openclaw.app.VoiceCaptureMode
 import ai.openclaw.app.closeNodeRuntimeTestFixture
 import ai.openclaw.app.gateway.DeviceAuthStore
+import ai.openclaw.app.gateway.ErrorShape
 import ai.openclaw.app.gateway.GatewayClientInfo
 import ai.openclaw.app.gateway.GatewayConnectOptions
 import ai.openclaw.app.gateway.GatewayEndpoint
@@ -122,7 +123,7 @@ class TalkModeManagerTest {
           requestedLanguages += language
           if (requestedLanguages.size == 1) {
             throw GatewayRequestRejected(
-              GatewaySession.ErrorShape(
+              ErrorShape(
                 code = "INVALID_REQUEST",
                 message = "invalid talk.session.create params at root",
               ),
@@ -145,7 +146,7 @@ class TalkModeManagerTest {
           requestPhoneRealtimeSessionWithLanguageFallback("de") {
             attempts += 1
             throw GatewayRequestRejected(
-              GatewaySession.ErrorShape(
+              ErrorShape(
                 code = "INVALID_REQUEST",
                 message = "invalid talk.session.appendAudio params",
               ),
@@ -1735,6 +1736,30 @@ class TalkModeManagerTest {
     }
     check(ready()) { "Talk work did not complete while driving its test dispatcher and Android looper" }
   }
+
+  @Test
+  fun playsSpeechThatTakesLongerThan45SecondsToGenerate() =
+    runBlocking {
+      val reply = CompletableDeferred<() -> Boolean>()
+      withNativeTalk(interceptRequest = { request, socket ->
+        if (request.getValue("method").jsonPrimitive.content != "talk.speak") return@withNativeTalk false
+        val id = request.getValue("id")
+        reply.complete {
+          socket.send("""{"type":"res","id":$id,"ok":true,"payload":{"provider":"test","outputFormat":"pcm_24000","audioBase64":"AQIDBA=="}}""")
+        }
+        true
+      }) { proof, _ ->
+        val manager = TalkModeManager(RuntimeEnvironment.getApplication(), proof.scope, proof.session, isConnected = { true })
+        val job = proof.scope.launch { manager.speakAssistantReply("Slow speech") }
+        awaitTalkWork(proof) { reply.isCompleted }
+        proof.scheduler.advanceTimeBy(50_000)
+        assertTrue(reply.await().invoke())
+        awaitTalkWork(proof) { job.isCompleted || proof.writes.isNotEmpty() }
+        assertEquals(manager.statusText.value, 1, proof.writes.size)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), proof.writes.single().second)
+        manager.stopTts()
+      }
+    }
 
   @Test
   fun textReadyDoesNotEnterSpeakingUntilAudioPlaybackStarts() =

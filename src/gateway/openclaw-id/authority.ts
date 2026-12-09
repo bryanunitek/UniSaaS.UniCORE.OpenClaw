@@ -50,7 +50,8 @@ import {
 import { nextPeopleExpiry } from "./invite-expiry.js";
 import { withSweptInvites, resolveReport, resolvedInvite } from "./invite-sweep.js";
 import { createBrowserRequestHandler, retainBrowserRequests } from "./member-browser-requests.js";
-import { canonicalMemberProfiles, type OpenClawIdMemberProfiles } from "./member-profiles.js";
+import type { PreparedMemberRole } from "./member-profile-role-contract.js";
+import { createCanonicalMemberProfiles, type OpenClawIdMemberProfiles } from "./member-profiles.js";
 import { retainMemberRecoveryUses } from "./member-recovery-uses.js";
 import {
   assertMemberRoleDefined,
@@ -106,21 +107,28 @@ export type DeviceTokenRef = { deviceId: string; role: string; peerKey: string }
 export function createOpenClawIdAuthority(
   store: {
     read: () => Promise<StoredClaw | undefined>;
-    write: (record: StoredClaw, assertCurrent?: () => void) => Promise<void>;
+    write: typeof writeStoredClaw;
     profiles?: OpenClawIdMemberProfiles;
   } = {
     read: readStoredClaw,
     write: writeStoredClaw,
   },
   memberRolesEnabled: () => boolean = () => true,
+  onMemberAccessReduced?: (profileId: string) => Promise<void>,
 ) {
-  const profiles = store.profiles ?? canonicalMemberProfiles;
+  const profiles = store.profiles ?? createCanonicalMemberProfiles(onMemberAccessReduced);
   let record: StoredClaw | undefined;
   let loading: Promise<StoredClaw | undefined> | undefined;
   let writeFailure: Error | undefined;
   const peopleListeners = new Set<() => void>();
   // Writes run one at a time so each sees the state the previous one committed.
   let queue: Promise<unknown> = Promise.resolve();
+  const settleRoles = (roles: readonly PreparedMemberRole[], recoveredCommit = false) =>
+    Promise.all(
+      [...new Map(roles.map((role) => [role.assignment.profileId, role])).values()].map((role) =>
+        role.settle(recoveredCommit),
+      ),
+    );
 
   // Complete local storage upgrades before publishing the loaded record or token bindings.
   const readInitial = async (): Promise<void> => {
@@ -133,10 +141,24 @@ export function createOpenClawIdAuthority(
       : stored;
     current = retainBrowserRequests(upgradeNodeCollections(current), nowSeconds());
     const retained = await retainMemberRecoveryUses(stored, current, profiles, memberRolesEnabled);
-    if (retained.record !== stored) {
-      await store.write(retained.record, retained.assertCurrent);
+    let committed = false;
+    try {
+      if (retained.record !== stored) {
+        try {
+          await store.write(retained.record, retained.assertCurrent, retained.roles, () => {
+            record = retained.record;
+            committed = true;
+          });
+        } catch (error) {
+          if (!committed) {
+            throw error;
+          }
+        }
+      }
+      record = retained.record;
+    } finally {
+      await settleRoles(retained.roles);
     }
-    record = retained.record;
   };
 
   // Check the live failure cell after awaits instead of retaining a narrowed pre-await value.
@@ -169,55 +191,84 @@ export function createOpenClawIdAuthority(
     return next;
   };
 
-  const commit = async (candidate: StoredClaw, assertCurrent?: () => void) => {
+  const commit = async (
+    candidate: StoredClaw,
+    assertCurrent?: () => void,
+    requestedRoles?: ReadonlyMap<string, string>,
+  ) => {
     const retained = retainBrowserRequests(candidate, nowSeconds(), record);
-    const prepared = await retainMemberRecoveryUses(record, retained, profiles, memberRolesEnabled);
+    const prepared = await retainMemberRecoveryUses(
+      record,
+      retained,
+      profiles,
+      memberRolesEnabled,
+      requestedRoles,
+    );
     const next = prepared.record;
     const previous = record;
+    let committed = false;
+    let recoveredCommit = false;
+    const install = () => {
+      if (committed) {
+        return;
+      }
+      record = next;
+      committed = true;
+      // Publish only committed People/display facts, before any network side effects.
+      if (
+        previous?.authority !== next.authority ||
+        previous?.invite_reports !== next.invite_reports ||
+        previous?.member_browser_requests !== next.member_browser_requests ||
+        previous?.owner_profile !== next.owner_profile ||
+        previous?.discovery.owner_account_id !== next.discovery.owner_account_id
+      ) {
+        notifyListeners(peopleListeners, undefined);
+      }
+    };
     const assertCommitCurrent = () => {
       prepared.assertCurrent();
       assertCurrent?.();
     };
     assertCommitCurrent();
     try {
-      await store.write(next, assertCommitCurrent);
-    } catch (error) {
-      // A rejected acknowledgement can follow a durable commit. Withdraw cached authority
-      // before reconciliation; no synchronous admission or later write may use a stale row.
-      writeFailure = new Error(
-        "OpenClaw ID storage outcome is uncertain; restart to reload authority",
-        { cause: error },
-      );
-      record = undefined;
-      notifyListeners(peopleListeners, undefined);
-      let stored: StoredClaw | undefined;
       try {
-        stored = await store.read();
-      } catch {
-        throw writeFailure;
-      }
-      if (!stored || !isDeepStrictEqual(clawStoreRows(stored), clawStoreRows(next))) {
-        if (
-          isDeepStrictEqual(stored && clawStoreRows(stored), previous && clawStoreRows(previous))
-        ) {
-          record = previous;
-          writeFailure = undefined;
+        await store.write(next, assertCommitCurrent, prepared.roles, install);
+      } catch (error) {
+        if (committed) {
+          // The compound writer's native receipt already proved this exact postimage.
+          return;
         }
-        throw error;
+        // A rejected acknowledgement can follow a durable commit. Withdraw cached authority
+        // before reconciliation; no synchronous admission or later write may use a stale row.
+        writeFailure = new Error(
+          "OpenClaw ID storage outcome is uncertain; restart to reload authority",
+          { cause: error },
+        );
+        record = undefined;
+        notifyListeners(peopleListeners, undefined);
+        let stored: StoredClaw | undefined;
+        try {
+          stored = await store.read();
+        } catch {
+          throw writeFailure;
+        }
+        if (!stored || !isDeepStrictEqual(clawStoreRows(stored), clawStoreRows(next))) {
+          if (
+            isDeepStrictEqual(stored && clawStoreRows(stored), previous && clawStoreRows(previous))
+          ) {
+            record = previous;
+            writeFailure = undefined;
+          }
+          throw error;
+        }
+        // One coherent read confirmed this exact postimage. Continue its effects once, no replay.
+        writeFailure = undefined;
+        recoveredCommit = true;
       }
-      // One coherent read confirmed this exact postimage. Continue its effects once, no replay.
-      writeFailure = undefined;
-    }
-    record = next;
-    // Publish only committed People/display facts, before any network side effects.
-    if (
-      previous?.authority !== next.authority ||
-      previous?.invite_reports !== next.invite_reports ||
-      previous?.member_browser_requests !== next.member_browser_requests ||
-      previous?.owner_profile !== next.owner_profile ||
-      previous?.discovery.owner_account_id !== next.discovery.owner_account_id
-    ) {
-      notifyListeners(peopleListeners, undefined);
+      install();
+    } finally {
+      // Admission observes the committed membership before invalidation or Stop can yield.
+      await settleRoles(prepared.roles, recoveredCommit);
     }
   };
 
@@ -446,24 +497,21 @@ export function createOpenClawIdAuthority(
         }
         const roleChange = assertMemberRoleDefined(input);
         await assertSandboxGrantReady(input);
-        if (roleChange && result.status === "applied") {
-          await profiles.setRole(roleChange.account_id, roleChange.role, false);
-        }
         const resolved = resolvedInvite(input);
-        await commit({
-          ...current,
-          authority: result.state,
-          ...(resolved
-            ? {
-                invite_reports: resolveReport(
-                  current.invite_reports,
-                  resolved.inviteId,
-                  resolved.resolution,
-                  now,
-                ),
-              }
-            : {}),
-        });
+        const candidate = { ...current, authority: result.state };
+        if (resolved) {
+          candidate.invite_reports = resolveReport(
+            current.invite_reports,
+            resolved.inviteId,
+            resolved.resolution,
+            now,
+          );
+        }
+        const requestedRoles =
+          roleChange && result.status === "applied"
+            ? new Map([[roleChange.account_id, roleChange.role]])
+            : undefined;
+        await commit(candidate, undefined, requestedRoles);
         const reconnect = roleChangeDisconnects(current.authority, result.state);
         return {
           ok: true,

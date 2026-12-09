@@ -6,7 +6,20 @@ import { resolveReplyFailoverFacts } from "../../agents/failover/request-error-f
 import { GENERIC_EXTERNAL_RUN_FAILURE_TEXT } from "../../agents/failover/user-copy.js";
 import { AgentHarnessPreflightError } from "../../agents/harness/errors.js";
 import { throwFallbackFailureSummary } from "../../agents/model-fallback-attempt.js";
-import type { FallbackAttempt } from "../../agents/model-fallback.types.js";
+import {
+  MODEL_FALLBACK_SKIPPED_CODE,
+  type FallbackAttempt,
+  type ModelFallbackRouteOrigin,
+} from "../../agents/model-fallback.types.js";
+import {
+  apiKey,
+  authProvider,
+  authStore,
+  platformModel,
+  profilePlan,
+  setProfileCooldown,
+} from "../../agents/runtime-plan/auth-fixtures.test-support.js";
+import { resolvePreparedRuntimeAuthAttempts } from "../../agents/runtime-plan/resolve-auth.js";
 import { WorkerTaskError } from "../../infra/worker-task-pool.js";
 import { SkillResourceDeliveryLimitError } from "../../skills/runtime/resource-delivery-error.js";
 import { SkillLibraryError } from "../../skills/skill-library-error.js";
@@ -28,19 +41,6 @@ const externalReply = (error: Error) =>
   buildExternalRunFailureReply({ message: error.message, error });
 const knownReply = (err: unknown, sessionCtx: TemplateContext = directContext) =>
   buildKnownAgentRunFailureReplyPayload({ err, sessionCtx, resolvedVerboseLevel: "off" });
-
-it("explains incompatible route credentials without asking the user to sign in again", () => {
-  const error = new FailoverError("private planner detail", {
-    reason: "auth",
-    provider: "openai",
-    status: 401,
-    code: "auth_route_incompatible",
-  });
-  expect(externalReply(error)).toEqual({
-    text: "The selected model route does not support this account's authentication type. Choose a compatible model route or account.",
-    isGenericRunnerFailure: false,
-  });
-});
 
 it("shows unshrinkable request guidance without verbose diagnostics", () => {
   const reason =
@@ -273,66 +273,213 @@ it("preserves local capacity guidance through provider-looking wrappers without 
   expect(knownReply(provider)).toBeDefined();
 });
 
-function replyWithChatFacts(err: unknown): string {
-  // The chat error handler resolves the same facts and passes them in.
-  const message = err instanceof Error ? err.message : String(err);
-  const failoverFacts = resolveReplyFailoverFacts(err, message);
-  const failureSummary = resolveReplyFailureSummary({
-    error: err,
-    message,
-    facts: failoverFacts,
-    attempts: err instanceof FailoverError ? err.attempts : undefined,
+const missingFallback: FallbackAttempt = {
+  provider: "clawrouter",
+  model: "anthropic/claude-opus-5-5",
+  reason: "model_not_found",
+  error: "ClawRouter catalog does not offer anthropic/claude-opus-5-5 to this key",
+};
+// Rate-limit and auth ordering can run the requested route after its fallbacks.
+const fallbackSummary = (requested: FallbackAttempt, order: "requested-first" | "reordered") => {
+  const route = (attempt: FallbackAttempt, routeOrigin: ModelFallbackRouteOrigin) => ({
+    provider: attempt.provider,
+    model: attempt.model,
+    routeOrigin,
+    routeResolution: "resolved" as const,
   });
-  return buildExternalRunFailureReply({ message, error: err }, { failoverFacts, failureSummary })
-    .text;
-}
-
-it("keeps billing guidance when a chain ends on a provider's own copy", () => {
-  const billing: FallbackAttempt = {
-    provider: "openai",
-    model: "gpt-5.4-mini",
-    reason: "billing",
-    error: "402 You exceeded your current quota, please check your plan and billing details.",
-    status: 402,
-  };
-  const planLimit: FallbackAttempt = {
-    provider: "google",
-    model: "gemini-4-argon",
-    reason: "rate_limit",
-    error: "429 Daily plan limit reached",
-    status: 429,
-  };
-  let err: unknown;
+  const chain = [
+    { attempt: requested, candidate: route(requested, "requested") },
+    { attempt: missingFallback, candidate: route(missingFallback, "configured-fallback") },
+  ];
+  if (order === "reordered") {
+    chain.reverse();
+  }
+  const last = order === "reordered" ? requested : missingFallback;
   try {
     throwFallbackFailureSummary({
-      attempts: [billing, planLimit],
-      candidates: [billing, planLimit].map(({ provider, model }) => ({ provider, model })),
-      lastError: new FailoverError(planLimit.error, {
-        provider: planLimit.provider,
-        model: planLimit.model,
-        status: planLimit.status,
-        reason: "rate_limit",
-        userMessage: "Your Google AI plan reached its daily limit. It resets tomorrow.",
+      attempts: chain.map((leg) => leg.attempt),
+      candidates: chain.map((leg) => leg.candidate),
+      lastError: new FailoverError(last.error, {
+        ...last,
+        reason: last.reason ?? "unknown",
+        // The fallback leg's own public copy must not label the requested route's failure.
+        userMessage: last === missingFallback ? "⚠️ fallback-authored copy" : undefined,
       }),
       label: "models",
       formatAttempt: ({ provider, model, error, reason }) =>
         `${provider}/${model}: ${error} (${reason})`,
     });
   } catch (error) {
-    err = error;
+    return error;
   }
+  throw new Error("expected a fallback summary");
+};
+const modelNotFound = expect.stringContaining("This model was not found");
 
-  expect(replyWithChatFacts(err)).toContain("billing");
+it.each([
+  ["rate limit", { reason: "rate_limit", error: "429 Rate limit reached for gpt-5.4-mini" }],
+  [
+    "Daybreak refusal",
+    {
+      reason: "format",
+      code: "OPENAI_ACCESS_PROGRAM_UNAVAILABLE",
+      error:
+        "This Daybreak program is not advertised for the current account, model, and runtime. Turn Daybreak off for this chat or refresh account capabilities.",
+    },
+  ],
+  [
+    "transcript race",
+    { reason: "unknown", error: "SQLite transcript changed while preparing rewrite for s-1" },
+  ],
+] as const)("a fallback chain after a %s shows the requested route's card", (_name, leg) => {
+  const requested = { provider: "openai", model: "gpt-5.4-mini", ...leg };
+  const alone = knownReply(new FailoverError(requested.error, requested))?.text;
+  expect(alone).not.toEqual(modelNotFound);
+  for (const order of ["requested-first", "reordered"] as const) {
+    expect(knownReply(fallbackSummary(requested, order))?.text).toBe(alone);
+  }
 });
 
+it("keeps the model-not-found card when the requested model is missing too", () => {
+  const err = fallbackSummary(
+    {
+      provider: "openai",
+      model: "gpt-retired",
+      reason: "model_not_found",
+      error: "The model `gpt-retired` does not exist",
+      status: 404,
+    },
+    "requested-first",
+  );
+  expect(knownReply(err)?.text).toEqual(modelNotFound);
+});
+
+it("describes a requested route that was only skipped by its rate-limit reason", () => {
+  const skipped: FallbackAttempt = {
+    provider: "openai",
+    model: "gpt-5.4-mini",
+    reason: "rate_limit",
+    code: MODEL_FALLBACK_SKIPPED_CODE,
+    error: "Shared model token rate limit; trying clawrouter/anthropic/claude-opus-5-5 first",
+  };
+  const text = knownReply(fallbackSummary(skipped, "requested-first"))?.text;
+  expect(text).not.toEqual(modelNotFound);
+  expect(text).not.toContain("Shared model token");
+  expect(text).not.toContain("fallback-authored");
+});
+
+it("names billing when the next turn finds the profile still in billing cooldown", async () => {
+  const profileId = "openai:private-profile";
+  const store = authStore({ [profileId]: apiKey("unused-key") });
+  setProfileCooldown(store, profileId, { cooldownReason: "billing" });
+  const plan = profilePlan(profileId);
+  const err = await resolvePreparedRuntimeAuthAttempts({
+    attempts: [
+      { kind: "profile", plan, profileId },
+      {
+        kind: "direct",
+        plan: authProvider,
+        allowAuthProfileFallback: false,
+        requiresPriorProfileAttempt: true,
+      },
+    ],
+    store,
+    model: platformModel,
+    modelId: platformModel.id,
+    errorMessage: "prepared auth failed",
+    materializeModel: async () => platformModel,
+    resolveAuth: async () => ({ plan: authProvider, auth: "unused" }),
+  }).catch((error: unknown) => error);
+
+  const text = knownReply(err)?.text;
+  expect(text).toBe(
+    "⚠️ The AI service reported a billing problem. Check your account's credit balance and usage limits before trying again.",
+  );
+  expect(text).not.toContain(profileId);
+});
+
+it.each(["billing route requested", "provider-authored route requested"] as const)(
+  "keeps billing guidance when a chain ends on provider-authored copy (%s)",
+  (shape) => {
+    const billing: FallbackAttempt = {
+      provider: "openai",
+      model: "gpt-5.4-mini",
+      reason: "billing",
+      error: "402 You exceeded your current quota, please check your plan and billing details.",
+      status: 402,
+    };
+    const planLimit: FallbackAttempt = {
+      provider: "google",
+      model: "gemini-4-argon",
+      reason: "rate_limit",
+      error: "429 Daily plan limit reached",
+      status: 429,
+    };
+    const origin = (attempt: FallbackAttempt) =>
+      (shape === "billing route requested") === (attempt === billing)
+        ? ("requested" as const)
+        : ("configured-fallback" as const);
+    let err: unknown;
+    try {
+      throwFallbackFailureSummary({
+        attempts: [billing, planLimit],
+        candidates: [billing, planLimit].map((attempt) => ({
+          provider: attempt.provider,
+          model: attempt.model,
+          routeOrigin: origin(attempt),
+          routeResolution: "resolved" as const,
+        })),
+        lastError: new FailoverError(planLimit.error, {
+          ...planLimit,
+          reason: "rate_limit",
+          userMessage: "⚠️ Your Google AI plan reached its daily limit. It resets tomorrow.",
+          providerAuthoredUserMessage: true,
+        }),
+        label: "models",
+        formatAttempt: ({ provider, model, error, reason }) =>
+          `${provider}/${model}: ${error} (${reason})`,
+      });
+    } catch (error) {
+      err = error;
+    }
+
+    expect(knownReply(err)?.text).toContain("billing");
+    // The chat error handler resolves the same facts and passes them in.
+    const message = err instanceof Error ? err.message : String(err);
+    const failoverFacts = resolveReplyFailoverFacts(err, message);
+    const failureSummary = resolveReplyFailureSummary({
+      error: err,
+      message,
+      facts: failoverFacts,
+      attempts: err instanceof FailoverError ? err.attempts : undefined,
+    });
+    expect(
+      buildExternalRunFailureReply({ message, error: err }, { failoverFacts, failureSummary }).text,
+    ).toContain("billing");
+  },
+);
+
 it("keeps a single provider's own billing copy", () => {
-  const copy = "Your Google AI plan has no credit left. Add credit in AI Studio.";
+  const copy = "⚠️ Your Google AI plan has no credit left. Add credit in AI Studio.";
   const err = new FailoverError("402 payment required", {
     reason: "billing",
     provider: "google",
     model: "gemini-4-argon",
     status: 402,
     userMessage: copy,
+    providerAuthoredUserMessage: true,
   });
-  expect(replyWithChatFacts(err)).toBe(copy);
+  const failoverFacts = resolveReplyFailoverFacts(err, err.message);
+  const failureSummary = resolveReplyFailureSummary({
+    error: err,
+    message: err.message,
+    facts: failoverFacts,
+  });
+  expect(failureSummary?.kind).toBe("billing");
+  expect(
+    buildExternalRunFailureReply(
+      { message: err.message, error: err },
+      { failoverFacts, failureSummary },
+    ).text,
+  ).toBe(copy);
 });

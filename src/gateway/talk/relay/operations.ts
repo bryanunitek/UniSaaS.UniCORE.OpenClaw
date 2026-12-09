@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { formatErrorMessage as formatError } from "../../../infra/errors.js";
+import { captureSessionTarget } from "../../../sessions/session-controller.lifecycle.js";
+import { getRpcSourceForGateway } from "../../../sessions/session-controller.rpc-sources.js";
 import { createDeferredCore } from "../../../shared/deferred.js";
 import { buildRealtimeVoiceAgentCancelProviderResult } from "../../../talk/agent-run-control-shared.js";
 import {
@@ -84,13 +86,13 @@ export function adoptTalkRealtimeRelaySession(
   }
 }
 
-/** Ensure a gateway-relay call has its durable record before transcript-free RPCs. */
+/** Prepare the relay-owned voice record for a client consult without a transcript. */
 export async function ensureTalkRealtimeRelayVoiceSession(params: {
   relaySessionId: string;
   connId: string;
   sessionKey: string;
 }): Promise<void> {
-  const session = getRelaySession(params.relaySessionId, params.connId);
+  const session = getAgentRelaySession(params.relaySessionId, params.connId);
   if (session.sessionTarget.sessionKey !== params.sessionKey.trim()) {
     throw new Error("Realtime relay session belongs to another agent session");
   }
@@ -257,6 +259,14 @@ function getRelaySession(relaySessionId: string, connId: string): RelaySession {
   });
 }
 
+function getAgentRelaySession(relaySessionId: string, connId: string): RelaySession {
+  const session = getRelaySession(relaySessionId, connId);
+  if (session.harness.talk.context.brain === "none") {
+    throw new Error("This operation requires an agent-backed Talk session");
+  }
+  return session;
+}
+
 export function sendTalkRealtimeRelayAudio(params: {
   relaySessionId: string;
   connId: string;
@@ -302,7 +312,7 @@ export function submitTalkRealtimeRelayToolResult(params: {
   result: unknown;
   options?: RealtimeVoiceToolResultOptions;
 }): void | Promise<void> {
-  const session = getRelaySession(params.relaySessionId, params.connId);
+  const session = getAgentRelaySession(params.relaySessionId, params.connId);
   if (session.toolCalls.isAgentCompleted(params.callId)) {
     return;
   }
@@ -425,7 +435,8 @@ export function submitTalkRealtimeRelayToolResult(params: {
   return trackToolResultCompletion(session.pendingWorkingToolResults, params.callId, completion);
 }
 
-export const registerTalkRealtimeRelayAgentRun = createRelayAgentRunRegistration(getRelaySession);
+export const registerTalkRealtimeRelayAgentRun =
+  createRelayAgentRunRegistration(getAgentRelaySession);
 
 /** Retires one provider-owned tool call and aborts its exact relay consult, if started. */
 export function cancelTalkRealtimeRelayProviderToolCall(
@@ -467,12 +478,23 @@ export function cancelTalkRealtimeRelayProviderToolCall(
   }
 
   const registration = session.activeAgentToolCalls.get(relayCallId);
-  if (registration?.isCurrent()) {
-    const { run } = registration;
+  const source =
+    registration?.isCurrent() &&
+    getRpcSourceForGateway(
+      registration.run.runId,
+      session.context.resolveGatewayContext,
+      captureSessionTarget({
+        storeScope: session.sessionTarget.storePath,
+        sessionKey: session.sessionTarget.canonicalKey,
+        agentId: session.sessionTarget.agentId,
+      }),
+    );
+  if (registration && source) {
     abortChatRunById(session.context, {
-      runId: run.runId,
-      sessionKey: run.sessionKey,
+      runId: registration.run.runId,
+      expectedEntry: source,
       stopReason: "realtime provider cancelled tool call",
+      diagnosticReason: "talk",
     });
   }
   clearRelayAgentToolCall(session, relayCallId);
@@ -505,7 +527,7 @@ export async function steerTalkRealtimeRelayAgentRun(params: {
 export function prepareTalkRealtimeRelayAgentControl(
   params: Parameters<typeof steerTalkRealtimeRelayAgentRun>[0],
 ): () => Promise<RealtimeVoiceAgentControlResult> {
-  const session = getRelaySession(params.relaySessionId, params.connId);
+  const session = getAgentRelaySession(params.relaySessionId, params.connId);
   const { sessionKey, canonicalKey } = session.sessionTarget;
   const requestedSessionKey = params.sessionKey?.trim();
   if (requestedSessionKey && requestedSessionKey !== sessionKey) {

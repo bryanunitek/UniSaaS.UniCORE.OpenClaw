@@ -1,6 +1,7 @@
 import type { Command } from "commander";
 import { detectCurrentSqliteCapabilities, nodeRuntimeFailure } from "../../../node-sqlite.mjs";
 import { TRIAGE_EXTERNAL_AGENTS } from "../../commands/triage-handoff.js";
+import { isTruthyEnvValue } from "../../infra/env.js";
 import { defaultRuntime, ExitError } from "../../runtime.js";
 import { formatErrorMessage as formatError, runCommandWithRuntime } from "../cli-utils.js";
 import { listExplicitOptionFlagsExcept } from "../command-options.js";
@@ -236,6 +237,14 @@ export function registerMaintenanceCommands(
               await import("../../commands/doctor/shared/model-replacement.js")
             ).parseDoctorModelReplacements(opts.replaceModel)
           : [];
+        if (
+          (opts.fix || opts.repair) &&
+          isTruthyEnvValue(process.env.OPENCLAW_UPDATE_IN_PROGRESS)
+        ) {
+          const { waitForServiceRepairState } =
+            await import("../daemon-cli/service-start-maintenance.js");
+          await waitForServiceRepairState();
+        }
         if (opts.clientCredentials) {
           const { prepareStartupClientCredentials, prepareLegacyMacIdentityCredentials } =
             await import("../../commands/startup-client-credentials.js");
@@ -389,7 +398,8 @@ export function registerMaintenanceCommands(
     .description("Reset local config/state (keeps the CLI installed)")
     .addHelpText("after", () => formatDocsHelp("/cli/reset"))
     .option("--scope <scope>", "config|config+creds+sessions|full (default: interactive prompt)")
-    .option("--yes", "Skip confirmation prompts", false)
+    .option("--yes", "Skip the ordinary reset confirmation", false)
+    .option("--allow-partial", "Accept a combined reset that skips newer databases", false)
     .option("--non-interactive", "Disable prompts (requires --scope + --yes)", false)
     .option("--dry-run", "Print actions without removing files", false)
     .action(async (opts) => {

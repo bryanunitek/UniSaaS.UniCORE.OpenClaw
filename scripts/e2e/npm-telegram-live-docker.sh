@@ -235,7 +235,8 @@ node --import tsx "$ROOT_DIR/scripts/e2e/lib/npm-telegram-live/prepare-package.m
 cleanup() {
   local rc=$?
   trap - EXIT
-  # Return the two mounts written by appuser to the host without following links.
+  # The appuser owns entries in both mounts. Return them to the host uploader
+  # and cleanup without widening modes or following links outside this run.
   if ! docker_e2e_docker_with_timeout 30s run --rm --network none --user 0:0 \
     -v "$OUTPUT_DIR_HOST:/output" -v "$npm_prefix_host:/npm-global" "$IMAGE_NAME" \
     find -P /output /npm-global -exec chown -h "$(id -u):$(id -g)" '{}' +; then
@@ -260,9 +261,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# A bind mount keeps the host owner even when the suite runs as appuser.
-docker_e2e_docker_with_timeout 30s run --rm --network none --user 0:0 \
-  -v "$OUTPUT_DIR_HOST:/output" "$IMAGE_NAME" chown -h appuser:appuser /output
+# Hand only the output mount root to the image's non-root user. Preserve its
+# mode; the EXIT trap returns the output to the host uploader.
+if ! docker_e2e_docker_with_timeout 30s run --rm --network none --user 0:0 \
+  -v "$OUTPUT_DIR_HOST:/output" "$IMAGE_NAME" chown -h appuser:appuser /output; then
+  echo "Could not prepare Telegram artifacts for the container user." >&2
+  exit 1
+fi
 
 docker_env=(
   -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0
@@ -471,6 +476,13 @@ if [ -n "${OPENCLAW_NPM_TELEGRAM_COMMAND_SCENARIO:-}" ]; then
   fi
   command_scenario_mount_args=(-v "$OPENCLAW_NPM_TELEGRAM_COMMAND_SCENARIO:/app/qa/scenarios/channels/telegram-repeated-command-authorization.yaml:ro")
 fi
+if [ -n "${OPENCLAW_NPM_TELEGRAM_CONTEXT_SCENARIO:-}" ]; then
+  if [ ! -f "$OPENCLAW_NPM_TELEGRAM_CONTEXT_SCENARIO" ]; then
+    echo "Frozen Telegram context scenario is missing" >&2
+    exit 1
+  fi
+  command_scenario_mount_args+=(-v "$OPENCLAW_NPM_TELEGRAM_CONTEXT_SCENARIO:/app/qa/scenarios/channels/telegram-context-command.yaml:ro")
+fi
 run_logged_print_heartbeat "npm-telegram-live-suite" 60 docker_e2e_run_with_harness \
   "${docker_env[@]}" \
   -v "$ROOT_DIR/.artifacts:/app/.artifacts" \
@@ -507,7 +519,7 @@ cleanup_recovery() {
 }
 trap cleanup_recovery EXIT
 
-dump_hotpath_logs() {
+dump_debug_logs() {
   local status="$1"
   echo "installed-package onboarding recovery hot path failed with exit code $status" >&2
   for file in \
@@ -523,7 +535,7 @@ dump_hotpath_logs() {
     fi
   done
 }
-trap 'status=$?; dump_hotpath_logs "$status"; exit "$status"' ERR
+openclaw_e2e_enable_failure_diagnostics
 
 test -x "$sut_command"
 openclaw_e2e_run_command "$sut_command" --version

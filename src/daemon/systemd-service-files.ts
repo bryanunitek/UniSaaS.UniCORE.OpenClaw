@@ -16,7 +16,6 @@ import {
   ServiceStartRefusalError,
   ServiceOwnershipRefusalError,
   findServiceOwnershipRefusal,
-  SYSTEMD_STATE_SELECTOR_KEYS,
 } from "./service-inspection-error.js";
 import { resolveSystemdServiceStartRefusal } from "./service-runtime.js";
 import type {
@@ -53,7 +52,11 @@ const SYSTEMD_NODE_DOTENV_FILENAME = "node.systemd.env";
 
 export function resolveSystemdUnitPathForName(env: GatewayServiceEnv, name: string): string {
   const home = normalizeWindowsPathSeparators(resolveDaemonHomeDir(env));
-  return path.posix.join(home, ".config", "systemd", "user", `${name}.service`);
+  const configHome =
+    env.XDG_CONFIG_HOME && path.posix.isAbsolute(env.XDG_CONFIG_HOME)
+      ? env.XDG_CONFIG_HOME
+      : path.posix.join(home, ".config");
+  return path.posix.join(configHome, "systemd", "user", `${name}.service`);
 }
 
 export function resolveSystemdServiceName(env: GatewayServiceEnv): string {
@@ -283,18 +286,6 @@ async function readSystemdManagerCommand(
               serviceUser: user,
               programArguments,
               workingDirectory: workingDirectory.replace(/^!/, ""),
-              selectors: Object.fromEntries(
-                SYSTEMD_STATE_SELECTOR_KEYS.flatMap((key) =>
-                  Object.hasOwn(inlineEnvironment, key) ? [[key, inlineEnvironment[key]]] : [],
-                ),
-              ),
-              selectorsIncomplete:
-                fileSpecs.length > 0 ||
-                unset.some((assignment) =>
-                  SYSTEMD_STATE_SELECTOR_KEYS.some(
-                    (key) => assignment === key || assignment.startsWith(`${key}=`),
-                  ),
-                ),
             }))
           : os.userInfo()
         : undefined;
@@ -303,6 +294,12 @@ async function readSystemdManagerCommand(
       (user === account.username ||
         user === String(account.uid) ||
         (user === "" && account.uid === 0));
+    // Root may inspect any account's unit; only a non-root caller reading another
+    // account's unit must not adopt that unit's endpoint and credentials.
+    const foreignServiceAccount =
+      account && !sameAccount && account.uid !== 0 && typeof user === "string"
+        ? user || "root"
+        : undefined;
 
     await binding?.verify();
     if (locationOnly) {
@@ -360,6 +357,7 @@ async function readSystemdManagerCommand(
       sourcePath,
       definitionPaths: [sourcePath, ...dropInPaths],
       ...(reloadPending ? { reloadPending: true } : {}),
+      ...(foreignServiceAccount !== undefined ? { foreignServiceAccount } : {}),
     };
   } finally {
     await close();

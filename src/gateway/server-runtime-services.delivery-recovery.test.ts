@@ -153,7 +153,10 @@ it("recovers a watcher-owned update notice on its runtime state after ambient ro
     trigger: "chat",
     before: { version: "2026.9.4" },
     target: { version: "2026.9.5" },
-    origin: { sessionKey },
+    origin: {
+      sessionKey,
+      deliveryContext: { channel: "matrix", to: recipient, accountId: "default" },
+    },
   });
   recordUpdateRunStep(run.runId, { step: "notice:ack", status: "completed" });
   const initiallyObserved = createDeferredCore();
@@ -177,7 +180,7 @@ it("recovers a watcher-owned update notice on its runtime state after ambient ro
     lastError: expect.stringContaining("Synthetic transport did not dispatch"),
   });
   expect(attempts).toEqual([
-    { text: expect.stringContaining("✅ OpenClaw updated"), stateDir: rootA },
+    { text: expect.stringContaining("OpenClaw updated"), stateDir: rootA },
   ]);
   const firstAttempt = expectDefined(attempts[0], "Expected failed transport attempt");
   expect(receipts).toEqual([]);

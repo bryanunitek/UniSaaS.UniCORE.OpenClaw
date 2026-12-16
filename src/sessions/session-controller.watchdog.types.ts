@@ -15,9 +15,15 @@ export type DiagnosticToolAwaiting =
     }>
   | Readonly<{
       kind: "exec";
-      phase: "preparing" | "running";
+      phase: "preparing" | "running" | "settling";
       deadlineSource: "default" | "explicit" | "none";
+      sessionId?: string;
     }>;
+
+export type TrackedWatchdogTool = SessionWatchdogSnapshot["tools"][number] & {
+  touch(): void;
+  awaiting?: readonly DiagnosticToolAwaiting[];
+};
 
 export type SessionWatchdogWait = {
   close: () => void;

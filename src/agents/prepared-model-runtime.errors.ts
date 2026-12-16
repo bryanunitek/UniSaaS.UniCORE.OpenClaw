@@ -2,17 +2,23 @@ import { toStringifiedError } from "@openclaw/normalization-core/error-coercion"
 import { PluginInstanceUnavailableError } from "../plugins/plugin-instance-error.js";
 import {
   isPreparedModelRuntimePluginLifecycleFailure,
+  isPreparedModelRuntimePublicationSupersededAssistantError,
+  isPreparedModelRuntimePublicationSupersededError,
   PreparedModelRuntimeOwnerNotPublishedError,
   PreparedModelRuntimePluginGenerationRetiredError,
   PreparedModelRuntimePublicationSupersededError,
+  PreparedModelRuntimeSupersededBeforeRequestError,
 } from "./prepared-model-runtime-admission-errors.js";
 import type { PreparedModelRuntimeInput } from "./prepared-model-runtime.types.js";
 
 export {
   isPreparedModelRuntimePluginLifecycleFailure,
+  isPreparedModelRuntimePublicationSupersededAssistantError,
+  isPreparedModelRuntimePublicationSupersededError,
   PreparedModelRuntimeOwnerNotPublishedError,
   PreparedModelRuntimePluginGenerationRetiredError,
   PreparedModelRuntimePublicationSupersededError,
+  PreparedModelRuntimeSupersededBeforeRequestError,
 };
 
 const refreshErrorSnapshots = new WeakMap<Error, Error>();

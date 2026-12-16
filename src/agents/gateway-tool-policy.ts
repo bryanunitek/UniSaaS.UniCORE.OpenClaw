@@ -8,6 +8,12 @@ import type { AnyAgentTool } from "./agent-tools.types.js";
 import { isCodeModeControlTool } from "./code-mode-control-tools.js";
 import { markToolExecutionRefused } from "./tool-effect-receipt.js";
 import { ToolAuthorizationError } from "./tool-input-error.js";
+import {
+  boundToolOperations,
+  hasToolActionSelector as hasAction,
+  toolPolicyNames,
+} from "./tool-operation-identity.js";
+import { restrictToolOperations } from "./tool-operation-policy.js";
 import { normalizeToolPolicyName } from "./tool-policy-shared.js";
 
 type GatewayToolPolicyTarget = { name: string; parameters: unknown };
@@ -29,20 +35,6 @@ function policyActions(policy: GatewayToolPolicyConfig, name: string): string[] 
   return lists.length
     ? lists.reduce((result, next) => result.filter((action) => next.includes(action)))
     : undefined;
-}
-
-function hasAction(schema: unknown): boolean {
-  if (!isRecord(schema)) {
-    return false;
-  }
-  return (
-    Boolean(isRecord(schema.properties) && schema.properties.action) ||
-    [schema.anyOf, schema.oneOf, schema.allOf].some(
-      (variants) =>
-        Array.isArray(variants) &&
-        variants.some((variant) => isRecord(variant) && hasAction(variant)),
-    )
-  );
 }
 
 function narrowActions(
@@ -100,6 +92,34 @@ function gatewayPolicyDenial(reason: string): ToolAuthorizationError {
   return markToolExecutionRefused(new ToolAuthorizationError(reason), { kind: "blocked", reason });
 }
 
+function assertGatewayPolicyAction(
+  name: string,
+  actions: readonly string[] | undefined,
+  action: string | undefined,
+): void {
+  if (!action || !actions?.includes(action)) {
+    throw gatewayPolicyDenial(
+      `Gateway tool policy denies ${name} action "${action ?? "<missing>"}".`,
+    );
+  }
+}
+
+export function assertGatewayToolActionAllowed(
+  toolName: string,
+  action: string,
+  config: OpenClawConfig | undefined = getRuntimeConfigSnapshot() ?? undefined,
+): void {
+  const policy = config?.tools?.gatewayPolicy;
+  if (!policy) {
+    return;
+  }
+  const name = normalizeToolPolicyName(toolName);
+  if (!toolAllowed(policy, name)) {
+    throw gatewayPolicyDenial(`Gateway tool policy denies tool "${name}".`);
+  }
+  assertGatewayPolicyAction(name, policyActions(policy, name), action.trim());
+}
+
 /** Capture the deployment policy when constructing the tool executor. */
 export function createGatewayToolPolicyAssertion(
   tool: GatewayToolPolicyTarget,
@@ -110,8 +130,16 @@ export function createGatewayToolPolicyAssertion(
     if (!policy || isGatewayToolPolicyControl(tool) || isCodeModeControlTool(tool)) {
       return;
     }
+    if (
+      boundToolOperations(tool) &&
+      toolPolicyNames(tool).every(
+        (id) => toolAllowed(policy, id) && policyActions(policy, id) === undefined,
+      )
+    ) {
+      return;
+    }
     const name = normalizeToolPolicyName(tool.name);
-    if (!toolAllowed(policy, name)) {
+    if (!toolAllowed(policy, name) || boundToolOperations(tool)) {
       throw gatewayPolicyDenial(`Gateway tool policy denies tool "${name}".`);
     }
     const actions = policyActions(policy, name);
@@ -120,11 +148,7 @@ export function createGatewayToolPolicyAssertion(
     }
     const action =
       isRecord(args) && typeof args.action === "string" ? args.action.trim() : undefined;
-    if (!action || !actions?.includes(action)) {
-      throw gatewayPolicyDenial(
-        `Gateway tool policy denies ${name} action "${action ?? "<missing>"}".`,
-      );
-    }
+    assertGatewayPolicyAction(name, actions, action);
   };
 }
 
@@ -141,6 +165,13 @@ export function applyGatewayToolPolicy<T extends GatewayToolPolicyTarget>(
   return tools.flatMap((tool) => {
     if (isGatewayToolPolicyControl(tool) || isCodeModeControlTool(tool)) {
       return [bind(tool, false)];
+    }
+    if (boundToolOperations(tool)) {
+      const admitted = restrictToolOperations(
+        tool,
+        (id) => toolAllowed(policy, id) && policyActions(policy, id) === undefined,
+      );
+      return admitted ? [bind(admitted, false)] : [];
     }
     const name = normalizeToolPolicyName(tool.name);
     if (!toolAllowed(policy, name)) {

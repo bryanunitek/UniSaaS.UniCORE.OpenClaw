@@ -77,7 +77,7 @@ export function applyTriggerRunResult(
     !result.interruptedByRestart &&
     sessionPrAutoFixTarget(job) !== undefined;
   const once = job.trigger?.once === true;
-  const succeeded = once ? result.completionStatus === "succeeded" : result.status === "ok";
+  const succeeded = result.completionStatus === "succeeded";
   const persistedEval =
     succeeded || failedAutoFixAttempt
       ? result.triggerEval
@@ -86,6 +86,9 @@ export function applyTriggerRunResult(
   if (opts.ownsOnceDisarm && result.triggerEval.fired && once && succeeded) {
     if (job.schedule.kind === "stream") {
       job.state.streamSourceIdentity = createCronSourceIdentity();
+    }
+    if (job.enabled) {
+      job.state.oneShotEnded = true;
     }
     job.enabled = false;
     job.state.nextRunAtMs = undefined;

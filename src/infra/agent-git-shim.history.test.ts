@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { expect, it } from "vitest";
 import { quoteCliArg } from "../cli/quote-cli-arg.js";
 import { withTempDir } from "../test-utils/temp-dir.js";
-import { buildAgentGitShimInstallCommand } from "./agent-git-shim-install.js";
+import { installAgentGitShim } from "./agent-git-shim-install.js";
 
 async function withHistoryFixture(
   run: (fixture: Awaited<ReturnType<typeof historyFixture>>) => Promise<void>,
@@ -40,14 +40,15 @@ async function historyFixture(
   const seed = path.join(root, "seed");
   let file = "folder/history file.txt";
   const shim = path.join(root, "git");
-  const installed = spawnSync("/bin/sh", ["-c", buildAgentGitShimInstallCommand(root)], {
-    env,
-    encoding: "utf8",
-  });
-  expect(installed.status, installed.stderr).toBe(0);
+  await installAgentGitShim(root, process.env.PATH ?? "");
   git(root, ["init", "--initial-branch=main", origin]);
   git(origin, ["config", "uploadpack.allowFilter", "true"]);
   let input = "";
+  if (options.rename) {
+    // A former use of the final name is outside the active file's ancestry.
+    const old = "folder/second renamed.txt";
+    input += `commit refs/heads/main\ncommitter Fixture <fixture@example.invalid> 1699999998 +0000\ndata 7\nhistory\nM 100644 inline ${old}\ndata 9\nold file\n\ncommit refs/heads/main\ncommitter Fixture <fixture@example.invalid> 1699999999 +0000\ndata 7\nhistory\nD ${old}\n\n`;
+  }
   let content = "";
   for (let index = 0; index < versions; index++) {
     content = `${append ? content : ""}history line ${index}\n`;
@@ -373,7 +374,15 @@ it.skipIf(process.platform === "win32")(
         if (mode === "follow") {
           prefix.push("-c", "log.follow=true");
         }
-        const args = [...prefix, "blame", "HEAD", "--", relative ? path.basename(file) : file];
+        const args = [
+          ...prefix,
+          "blame",
+          "-L",
+          "1,4",
+          "HEAD",
+          "--",
+          relative ? path.basename(file) : file,
+        ];
         const result = await invoke(
           args,
           relative ? path.join(linked, "folder") : linked,

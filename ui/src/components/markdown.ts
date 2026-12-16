@@ -17,6 +17,7 @@ import {
   restoreMarkdownHumanMentions,
 } from "./markdown-human-mentions.ts";
 import type { MarkdownJson } from "./markdown-json.ts";
+import type { MarkdownMathBudget } from "./markdown-math.ts";
 import { createMarkdownParser } from "./markdown-parser.ts";
 import { stripProgressCardRawContentBlocks } from "./markdown-raw-content.ts";
 import {
@@ -26,9 +27,11 @@ import {
   type MarkdownRenderOptions,
 } from "./markdown-render-options.ts";
 import {
+  currentControlUiBasePath,
+  isControlUiRoutePath,
+  isMountedUpdatesHref,
   markdownSanitizer,
   normalizeDocsRootHref,
-  isControlUiRoutePath,
 } from "./markdown-sanitizer.ts";
 import { streamingMarkdownStableHtml } from "./markdown-streaming-state.ts";
 import { isMarkdownBlockArtText, normalizeMarkdownLineBreaks } from "./markdown-text.ts";
@@ -91,6 +94,11 @@ function hasMarkdownContentName(node: Node): boolean {
   return [...node.childNodes].some(hasMarkdownContentName);
 }
 
+function isMarkdownHostFileHref(href: string): boolean {
+  // A mount like /home/ops can otherwise make this route look like a workspace file.
+  return isHostLocalMarkdownFileHref(href) && !isMountedUpdatesHref(href);
+}
+
 function decorateMarkdownAnchor(node: Element): void {
   if (!(node instanceof HTMLAnchorElement)) {
     return;
@@ -100,7 +108,7 @@ function decorateMarkdownAnchor(node: Element): void {
     return;
   }
 
-  if (isHostLocalMarkdownFileHref(href)) {
+  if (isMarkdownHostFileHref(href)) {
     node.removeAttribute("href");
     return;
   }
@@ -155,7 +163,15 @@ function decorateMarkdownAnchor(node: Element): void {
   node.setAttribute("target", "_blank");
 }
 
-const markdownParser = createMarkdownParser();
+const markdownParser = createMarkdownParser(isMarkdownHostFileHref);
+
+export function parseMarkdownTokens(source: string, options: MarkdownRenderEnv) {
+  return markdownParser.parse(source, options);
+}
+
+export function normalizeMarkdownInput(source: string): string {
+  return normalizeMarkdownLineBreaks(stripUnsupportedCitationControlMarkers(source));
+}
 
 // Uncached render core shared by the static and streaming paths. The streaming
 // tail changes on every delta, so routing it through here (instead of the cached
@@ -163,7 +179,7 @@ const markdownParser = createMarkdownParser();
 // The live entry supplies token rendering so settled history does not load it.
 export function renderSanitizedMarkdown(
   renderInput: string,
-  renderOptions: MarkdownRenderEnv,
+  renderOptions: MarkdownRenderEnv & { mathBudget?: MarkdownMathBudget },
   blockArt?: boolean,
   renderTokens?: typeof import("./markdown-tokens.ts").renderMarkdownTokens,
   returnFragment = false,
@@ -200,7 +216,7 @@ export function renderSanitizedMarkdown(
   let rendered: string | HTMLDivElement;
   try {
     if (renderTokens) {
-      const tokens = markdownParser.parse(input, renderOptions);
+      const tokens = parseMarkdownTokens(input, renderOptions);
       const fragment = renderTokens(tokens, renderOptions, sanitizer, decorateMarkdownAnchor);
       if (fragment) {
         const template = document.createElement("template");
@@ -286,9 +302,7 @@ function prepareSanitizedMarkdown(
         )
       : { source: markdownLocal, tokens: [] };
   renderOptions.humanMentionTokens = prepared.tokens;
-  const renderInput = normalizeMarkdownLineBreaks(
-    stripUnsupportedCitationControlMarkers(prepared.source),
-  );
+  const renderInput = normalizeMarkdownInput(prepared.source);
   if (!renderInput.trim()) {
     return prewarm ? false : "";
   }
@@ -385,7 +399,7 @@ function prepareSanitizedMarkdown(
 }
 
 export function markdownRenderKey(options: MarkdownRenderEnv): string {
-  return `${i18n.getLocale()}\0${options.assistantTranscriptRoleHeaders}\0${options.codeBlockChrome}\0${options.codeBlockInteraction}\0${options.fileLinks}\0${options.documentFileLinks}\0${options.interactiveImages}\0${options.linkFavicons}\0${options.progressBars}\0${options.relativeLinks}\0${options.mode}\0${options.remoteImages}\0${options.sessionLinks}\0${options.tableInteractions}\0${JSON.stringify(options.humanMentionTokens ?? [])}\0${JSON.stringify(options.skillReferences)}`;
+  return `${i18n.getLocale()}\0${currentControlUiBasePath()}\0${options.assistantTranscriptRoleHeaders}\0${options.codeBlockChrome}\0${options.codeBlockInteraction}\0${options.fileLinks}\0${options.documentFileLinks}\0${options.interactiveImages}\0${options.linkFavicons}\0${options.progressBars}\0${options.relativeLinks}\0${options.mode}\0${options.remoteImages}\0${options.sessionLinks}\0${options.tableInteractions}\0${JSON.stringify(options.humanMentionTokens ?? [])}\0${JSON.stringify(options.skillReferences)}`;
 }
 
 function toPlainTextElement(value: string, options: MarkdownRenderEnv): HTMLDivElement {

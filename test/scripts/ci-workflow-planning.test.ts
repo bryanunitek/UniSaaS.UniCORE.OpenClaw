@@ -350,6 +350,17 @@ describe("PostgreSQL conformance selection", () => {
     [["extensions/team-reports/src/store-read-budget.test.ts"], false],
     [["src/agents/harness/context-engine-turn-outbox.test.ts"], false],
     [["src/state/openclaw-agent-db-disposal.test.ts"], false],
+    [
+      ["src/gateway/server-model-catalog.ts", "src/gateway/server-methods/models-list-result.ts"],
+      false,
+    ],
+    [
+      ["src/gateway/server-model-catalog.ts"],
+      true,
+      { eventName: "workflow_dispatch", releaseGate: true },
+    ],
+    [["src/gateway/server-startup-bootstrap.ts"], true],
+    [["src/gateway/server-database-engine-cron.test-support.ts"], true],
     [["src/gateway/server-test-support.ts"], true],
     [["src/gateway/server.hooks.test.ts", "src/gateway/server.ts"], true],
     [
@@ -3263,6 +3274,7 @@ describe("ci workflow guards", () => {
       outputs: Record<string, string>,
       overrides: Partial<Parameters<typeof evaluateWorkflowExpression>[1]> = {},
       rejectBlacksmith = false,
+      readWorkflowFile = readWorkflow,
     ) {
       const context = {
         // Count full-manifest rows after admission, not a default security-only push.
@@ -3286,26 +3298,34 @@ describe("ci workflow guards", () => {
         preflightOutputs: outputs,
       };
       const sandbox = {};
-      const evaluate = (value: unknown, matrix: Record<string, unknown> = {}) =>
+      const evaluate = (
+        value: unknown,
+        matrix: Record<string, unknown> = {},
+        inputs = context.inputs,
+      ) =>
         typeof value === "string" && value.startsWith("${{")
-          ? evaluateWorkflowExpression(value, Object.assign(context, { matrix }), sandbox)
+          ? evaluateWorkflowExpression(value, { ...context, matrix, inputs }, sandbox)
           : value;
+      const isSelected = (
+        condition?: string,
+        matrix?: Record<string, unknown>,
+        inputs?: Record<string, unknown>,
+      ) =>
+        !condition ||
+        evaluate(condition.startsWith("${{") ? condition : `\${{ ${condition} }}`, matrix, inputs);
       const rows: string[] = [];
       const hostedLabels = new Set(["ubuntu-24.04", "windows-2025", "xcode-27", "xcode-27-xlarge"]);
-      for (const [name, job] of Object.entries(readCiWorkflow().jobs)) {
+      for (const [name, job] of Object.entries(readWorkflowFile(".github/workflows/ci.yml").jobs)) {
         const definition = job as {
           if?: string;
           uses?: string;
+          with?: Record<string, unknown>;
           "runs-on": string;
           strategy?: {
             matrix: string | { include?: Record<string, unknown>[]; [key: string]: unknown };
           };
         };
-        const condition = definition.if;
-        if (
-          condition &&
-          !evaluate(condition.startsWith("${{") ? condition : `\${{ ${condition} }}`)
-        ) {
+        if (!isSelected(definition.if)) {
           continue;
         }
         const matrix = evaluate(definition.strategy?.matrix) as
@@ -3335,14 +3355,33 @@ describe("ci workflow guards", () => {
               Object.entries(entry).every(([key, value]) => row[key] === value),
             ),
         );
-        const runners = definition.uses?.startsWith("./.github/workflows/")
-          ? Object.values(readWorkflow(definition.uses.slice(2)).jobs).map(
-              (child) => (child as { "runs-on": string })["runs-on"],
-            )
-          : [definition["runs-on"]];
+        const reusable = definition.uses?.startsWith("./.github/workflows/")
+          ? readWorkflowFile(definition.uses.slice(2))
+          : undefined;
+        const jobs = reusable
+          ? (Object.values(reusable.jobs) as Pick<typeof definition, "if" | "runs-on">[])
+          : [definition];
         for (const row of selectedRows) {
-          for (const runner of runners) {
-            const physicalRunner = evaluate(runner, row);
+          const inputs = reusable
+            ? Object.fromEntries(
+                Object.entries(
+                  (reusable.on.workflow_call?.inputs ?? {}) as Record<
+                    string,
+                    { type: "boolean" | "number" | "string"; default?: unknown }
+                  >,
+                ).map(([inputName, input]) => [
+                  inputName,
+                  Object.hasOwn(definition.with ?? {}, inputName)
+                    ? evaluate(definition.with?.[inputName], row)
+                    : (input.default ?? { boolean: false, number: 0, string: "" }[input.type]),
+                ]),
+              )
+            : context.inputs;
+          for (const childJob of jobs) {
+            if (reusable && !isSelected(childJob.if, row, inputs)) {
+              continue;
+            }
+            const physicalRunner = evaluate(childJob["runs-on"], row, inputs);
             if (rejectBlacksmith) {
               expect(JSON.stringify(physicalRunner), name).not.toContain("blacksmith");
             }
@@ -3354,6 +3393,38 @@ describe("ci workflow guards", () => {
       }
       return rows;
     }
+
+    it("uses workflow-call defaults and preserves caller overrides in hosted parity", () => {
+      const readFixture = (filePath: string) =>
+        filePath === ".github/workflows/ci.yml"
+          ? {
+              jobs: {
+                caller: {
+                  uses: "./.github/workflows/child.yml",
+                  with: { skip: "${{ github.event_name == 'pull_request' }}" },
+                },
+              },
+            }
+          : {
+              on: {
+                workflow_call: {
+                  inputs: {
+                    skip: { type: "boolean", default: true },
+                    label: { type: "string", default: "ubuntu-24.04" },
+                    count: { type: "number" },
+                  },
+                },
+              },
+              jobs: {
+                child: {
+                  if: "!inputs.skip && toJSON(inputs.count) == '0'",
+                  "runs-on": "${{ inputs.label }}",
+                },
+              },
+            };
+      expect(emittedHostedRows({}, {}, false, readFixture)).toEqual(["caller"]);
+      expect(emittedHostedRows({}, { eventName: "pull_request" }, false, readFixture)).toEqual([]);
+    });
 
     const ordinaryEventTargets = [
       "test/scripts/run-vitest-bounded.test.ts",
@@ -4429,6 +4500,83 @@ describe("ci workflow guards", () => {
     expect(runStep.run).not.toContain("pnpm test:windows:ci:3");
   });
 
+  it("registers both cleanup owners in the third Mac partition", () => {
+    const scripts = JSON.parse(readFileSync("package.json", "utf8")).scripts;
+    expect(scripts["test:macos:ci:3"].split(" ")).toEqual([
+      "node",
+      "scripts/test-projects.mts",
+      "src/commands/cleanup-path-dependencies.test.ts",
+      "src/commands/cleanup-live-state.test.ts",
+    ]);
+    expect(scripts["test:macos:ci"].split(" && ")).toEqual(
+      [1, 2, 3].map((part) => `pnpm test:macos:ci:${part}`),
+    );
+  });
+
+  it.each([
+    ["src/commands/cleanup-path-dependencies.ts", true],
+    ["src/commands/cleanup-path-dependencies.test.ts", true],
+    ["src/commands/cleanup-live-state.test.ts", true],
+    ["src/commands/cleanup-plan.ts", true],
+    ["src/commands/cleanup-workspace-plan.ts", true],
+    ["src/commands/cleanup-utils.ts", true],
+    ["src/commands/uninstall.ts", true],
+    ["src/commands/reset.ts", true],
+    ["src/config/defaults.ts", false],
+    ["package.json", false],
+  ] as const)("selects only Mac cleanup proof for PR input %s (%s)", (changedPath, selected) => {
+    const manifest = runCiManifestFixture({
+      bundledPlanner: true,
+      eventName: "pull_request",
+      changedPaths: [changedPath],
+      scopeEnv: { OPENCLAW_CI_RUN_MACOS: "false", OPENCLAW_CI_RUN_MACOS_NODE: "false" },
+    });
+    expect(manifest.status, manifest.output).toBe(0);
+    expect(manifest.outputs.run_macos_node).toBe(String(selected));
+    expect(readJsonOutput(manifest.outputs, "macos_node_matrix").include).toEqual(
+      selected ? [{ check_name: "macos-node-3", runtime: "node", task: "test-3" }] : [],
+    );
+    expect(manifest.outputs.run_macos_swift).toBe("false");
+    expect(manifest.outputs.run_ios_build).toBe("false");
+    expect(
+      evaluateWorkflow(readCiWorkflow().jobs["macos-node"].if, {
+        eventName: "pull_request",
+        preflightOutputs: manifest.outputs,
+      }),
+    ).toBe(selected);
+  });
+
+  it("does not request cleanup proof from a historical two-partition target", () => {
+    const manifest = runCiManifestFixture({
+      bundledPlanner: true,
+      eventName: "pull_request",
+      macosNodeParts: 2,
+      changedPaths: ["src/commands/cleanup-live-state.test.ts"],
+    });
+    expect(manifest.status, manifest.output).toBe(0);
+    expect(manifest.outputs.run_macos_node).toBe("false");
+    expect(readJsonOutput(manifest.outputs, "macos_node_matrix").include).toEqual([]);
+  });
+
+  it.each(["push", "schedule"] as const)(
+    "keeps every Mac partition for a %s with cleanup changes",
+    (eventName) => {
+      const manifest = runCiManifestFixture({
+        bundledPlanner: true,
+        eventName,
+        changedPaths: ["src/commands/cleanup-live-state.test.ts"],
+      });
+      expect(manifest.status, manifest.output).toBe(0);
+      expect(readJsonOutput(manifest.outputs, "macos_node_matrix").include).toEqual(
+        [1, 2, 3].map((part) => ({
+          check_name: `macos-node-${part}`,
+          runtime: "node",
+          task: `test-${part}`,
+        })),
+      );
+    },
+  );
+
   it.skipIf(process.platform === "win32")(
     "executes each Mac partition once and keeps historical coverage",
     () => {
@@ -4477,6 +4625,23 @@ describe("ci workflow guards", () => {
       }
       expect(job.strategy["max-parallel"]).toBe(3);
       expect(runStep.env.OPENCLAW_VITEST_MAX_WORKERS).toBe(2);
+      const cleanup = runCiManifestFixture({
+        bundledPlanner: true,
+        eventName: "pull_request",
+        changedPaths: ["src/commands/cleanup-live-state.test.ts"],
+      });
+      expect(cleanup.status, cleanup.output).toBe(0);
+      const [cleanupRow] = readJsonOutput(cleanup.outputs, "macos_node_matrix").include;
+      const cleanupRun = runWorkflowShellScript(runStep.run, {
+        cwd,
+        env: {
+          ...process.env,
+          PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+          TASK: cleanupRow.task,
+        },
+      });
+      expect(cleanupRun.status, cleanupRun.stdout + cleanupRun.stderr).toBe(0);
+      expect(cleanupRun.stdout.match(/^selected=(.*)$/m)?.[1]).toBe("test:macos:ci:3");
     },
   );
 
@@ -8212,6 +8377,54 @@ describe("ci workflow guards", () => {
     );
   });
 
+  it("installs pinned Bun for a packed Node PTY proof without installing it for other process tests", () => {
+    const groups = [
+      ["pty", "src/process/terminal-pty-node.test.ts"],
+      ["other", "src/process/terminal-pty-node.failure.test.ts"],
+    ].map(([name, file]) => ({
+      checkName: `checks-node-${name}`,
+      shardName: name,
+      groups: [
+        {
+          configs: ["test/vitest/vitest.process.config.ts"],
+          includePatterns: [file],
+          shard_name: name,
+        },
+      ],
+      requiresDist: false,
+      runner: "ubuntu-24.04",
+    }));
+    const manifest = runCiManifestFixture({
+      bundledPlanner: true,
+      bunTestRuntime: true,
+      runtimeJobs: true,
+      eventName: "workflow_dispatch",
+      scopeEnv: { OPENCLAW_CI_TEST_RUNTIME_POLICY: "dual-all" },
+      nodeTestShards: groups,
+    });
+    expect(manifest.status, manifest.output).toBe(0);
+    const rows = readJsonOutput(manifest.outputs, "checks_node_core_nondist_matrix").include;
+    const job = readCiWorkflow().jobs["checks-node-core-test-nondist-shard"];
+    const setup = requiredWorkflowStep(job.steps, "Setup pinned Bun test runtime");
+    for (const [checkName, needsBun] of [
+      ["checks-node-pty (node)", true],
+      ["checks-node-other (node)", false],
+    ]) {
+      const row = rows.find(
+        (candidate: { check_name: string }) => candidate.check_name === checkName,
+      );
+      expect(row).toMatchObject({ groups_gzip_base64: expect.any(String) });
+      expect(
+        evaluateWorkflowCondition(setup.if, {
+          eventName: "workflow_dispatch",
+          matrix: row,
+          repository: "openclaw/openclaw",
+          runAttempt: 1,
+        }),
+      ).toBe(needsBun);
+    }
+  });
+
   it.each(["bun-all", "dual-all"])("schedules independent required %s runtime jobs", (policy) => {
     const targets = ["src/cli/cli-process-diagnostics.test.ts", "src/utils/fixture.test.ts"];
     const manifest = runCiManifestFixture({
@@ -8892,7 +9105,7 @@ describe("ci workflow guards", () => {
     });
     expect(checkout.env.CHECKOUT_SHA).toBe("${{ needs.preflight.outputs.checkout_revision }}");
     expect(releaseGateMerge.if).toBe(
-      "(matrix.task == 'startup-corpus' || startsWith(matrix.task, 'release-lint-')) && github.event_name == 'workflow_dispatch' && inputs.release_gate",
+      "(matrix.task == 'bundled-protocol' || matrix.task == 'startup-corpus' || startsWith(matrix.task, 'release-lint-')) && github.event_name == 'workflow_dispatch' && inputs.release_gate",
     );
     expect(checksFastRun.run).toContain("startup-corpus)");
     expect(checksFastRun.run).toContain("coercion-helpers)");
@@ -10865,6 +11078,23 @@ describe("ci workflow guards", () => {
 
   it.each([
     {
+      label: "unshared UI unit leaf",
+      selector: "true",
+      full: false,
+      eventName: "pull_request",
+      rows: 1,
+      unit: true,
+      selectedUnit: true,
+    },
+    {
+      label: "shared UI unit entry",
+      selector: "false",
+      full: false,
+      eventName: "pull_request",
+      rows: 3,
+      unit: true,
+    },
+    {
       label: "unshared E2E leaf",
       selector: "true",
       full: false,
@@ -10908,8 +11138,8 @@ describe("ci workflow guards", () => {
       rows: 3,
     },
   ] as const)("retains E2E coverage while selecting UI unit owners: $label", (scenario) => {
-    const target = "ui/src/e2e/fixture-1.e2e.test.ts";
     const selectedUnit = expectDefined(CI_MANIFEST_FIXTURE_TARGETS.ui[0], "UI fixture");
+    const target = "unit" in scenario ? selectedUnit : "ui/src/e2e/fixture-1.e2e.test.ts";
     const manifest = runCiManifestFixture({
       bundledPlanner: true,
       historicalCompatibility: false,
@@ -10917,7 +11147,7 @@ describe("ci workflow guards", () => {
       changedPaths: [target],
       selectedTestTargets: [target, ...("selectedUnit" in scenario ? [selectedUnit] : [])],
       changedPlannerSource: `export const createChangedNodeTestShards = () => [];
-        ${scenario.selector === undefined ? "" : `export const hasOnlyUnsharedUiE2eTestChanges = () => ${scenario.selector};`}`,
+        ${scenario.selector === undefined ? "" : `export const hasOnlyUnsharedUi${"unit" in scenario ? "Unit" : "E2e"}TestChanges = () => ${scenario.selector};`}`,
       scopeEnv: {
         OPENCLAW_CI_RUN_UI_TESTS: "true",
         OPENCLAW_CI_FULL: String(scenario.full),
@@ -10934,11 +11164,13 @@ describe("ci workflow guards", () => {
         ).flat(),
       ).toEqual([selectedUnit]);
     }
-    expect(
-      resolveSelectedUiIncludes(
-        expectDefined(manifest.outputs.ui_e2e_test_groups_gzip_base64, "E2E selection"),
-      ).flat(),
-    ).toContain(target);
+    if (!("unit" in scenario)) {
+      expect(
+        resolveSelectedUiIncludes(
+          expectDefined(manifest.outputs.ui_e2e_test_groups_gzip_base64, "E2E selection"),
+        ).flat(),
+      ).toContain(target);
+    }
   });
 
   it.each([
@@ -11446,9 +11678,10 @@ describe("ci workflow guards", () => {
       const root = tempDirs.make("openclaw-production-artifact-command-");
       mkdirSync(path.join(root, "test/vitest"), { recursive: true });
       mkdirSync(path.join(root, "scripts"), { recursive: true });
+      const configPath = "test/vitest/vitest.ui-e2e.config.ts";
       writeFileSync(
-        path.join(root, "test/vitest/vitest.ui-e2e.config.ts"),
-        supported ? "// ui-e2e-production-artifact-contract-v1" : "export default {};",
+        path.join(root, configPath),
+        supported ? readFileSync(configPath) : "export default {};",
       );
       const receipt = path.join(root, "invocation.json");
       writeFileSync(

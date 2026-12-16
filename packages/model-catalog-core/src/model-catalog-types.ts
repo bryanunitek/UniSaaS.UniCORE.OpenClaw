@@ -53,6 +53,7 @@ export type ModelCatalogCompatConfig = {
   supportsReasoningEffort?: boolean;
   /** Whether the model accepts the temperature parameter (GPT-5.6 family rejects it). */
   supportsTemperature?: boolean;
+  supportsTopP?: boolean;
   /** Whether the provider honors top-level `instructions` on Responses requests. */
   supportsInstructions?: boolean;
   /** Whether the model caches top-level `instructions`; false sends the system prompt as input. */
@@ -94,6 +95,7 @@ export type ModelCatalogCompatConfig = {
   requiresOpenAiAnthropicToolPayload?: boolean;
   thinkingFormat?: ModelCatalogThinkingFormat;
   supportedReasoningEfforts?: string[];
+  supportedServiceTiers?: string[];
   reasoningEffortMap?: Record<string, string>;
   visibleReasoningDetailTypes?: string[];
   /** Thinking level a new session starts at. Its presence makes the row own the thinking profile. */
@@ -200,9 +202,19 @@ export function listMappedModelThinkingLevels(model: {
     return [];
   }
   const mapping = asOptionalRecord(compat?.reasoningEffortMap);
+  const accepted = Array.isArray(efforts)
+    ? efforts.flatMap((effort) => (typeof effort === "string" ? [effort.trim()] : []))
+    : undefined;
+  const canonical = new Map<string, string>();
+  for (const [level, effort] of Object.entries(mapping ?? {})) {
+    const key = level.trim().toLowerCase();
+    if (typeof effort === "string" && (level === key || !canonical.has(key))) {
+      canonical.set(key, effort.trim());
+    }
+  }
   const mapped = new Set(
-    Object.entries(mapping ?? {}).flatMap(([level, effort]) =>
-      typeof effort === "string" && effort.trim() ? [level.trim().toLowerCase()] : [],
+    [...canonical].flatMap(([level, effort]) =>
+      effort && (effort !== "none" || !accepted || accepted.includes(effort)) ? [level] : [],
     ),
   );
   return MODEL_CATALOG_THINKING_LEVELS.filter((level) => mapped.has(level));

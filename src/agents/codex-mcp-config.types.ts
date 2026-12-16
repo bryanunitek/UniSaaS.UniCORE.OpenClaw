@@ -11,6 +11,7 @@ export type CodexBundleMcpThreadConfig = {
     mcp_servers: CodexMcpServersConfig;
   };
   diagnostics: BundleMcpDiagnostic[];
+  /** The bundled Codex harness no longer reads `evaluated` or `fingerprint`. */
   evaluated: boolean;
   fingerprint?: string;
   /** Enabled static servers across bundle defaults and owner config. */
@@ -22,6 +23,12 @@ export type CodexBundleMcpThreadConfig = {
 export type LoadCodexBundleMcpThreadConfigParams = {
   workspaceDir: string;
   agentId?: string;
+  oauthProjection?: {
+    agentDir?: string;
+    allowLiteralOAuthProjection: boolean;
+    onServerUnavailable?: (serverName: string, error: unknown) => void;
+    signal?: AbortSignal;
+  };
   /** Read-only initialization cannot provision data directories or requester transports. */
   preparationOnly?: true;
   cfg?: OpenClawConfig;

@@ -44,7 +44,7 @@ function doctorConfigFlowPendingInputs(
     const snapshot = await readSnapshot();
     const { resolveStateMigrationConfigInput } =
       await import("./doctor/shared/legacy-config-state-migration-input.js");
-    const input = resolveStateMigrationConfigInput({
+    const input = await resolveStateMigrationConfigInput({
       snapshot,
       baseConfig: snapshot.sourceConfig ?? snapshot.config ?? {},
     });
@@ -331,7 +331,7 @@ function doctorConfigFlowPendingInputs(
             { hasDaemonRuntimePinMigrationWork },
             { hasLegacyConfigMachineState },
           ] = await Promise.all([
-            import("../daemon/runtime-pin-store.js"),
+            import("../daemon/runtime-pin-paths.js"),
             import("../infra/state-migrations.daemon-runtime-pins.js"),
             import("../infra/state-migrations.config-machine-state.js"),
           ]);

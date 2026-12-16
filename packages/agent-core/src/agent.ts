@@ -18,10 +18,11 @@ import {
   getInternalToolTurnCompletion,
   setInternalBeforeRequest,
 } from "./internal-hooks.js";
+import { isOpenClawSystemUpdateMessage } from "./operator-messages.js";
 import { PendingMessageQueue } from "./pending-message-queue.js";
 import { resolveAgentReasoningOption } from "./reasoning.js";
 import { type AgentCoreStreamRuntimeDeps, resolveAgentCoreStreamFn } from "./runtime-deps.js";
-import { ToolInterruptions } from "./tool-interruption.js";
+import { ToolInterruptions, type ToolInterruptionResult } from "./tool-interruption.js";
 import { createToolRepeatState, type ToolRepeatState } from "./tool-repeat-guard.js";
 import {
   appendInterruptedTurnMessage,
@@ -214,6 +215,12 @@ export class Agent {
     this.prepareNextTurnWithContext = options.prepareNextTurnWithContext;
     this.steeringQueue = new PendingMessageQueue(options.steeringMode ?? "one-at-a-time");
     this.followUpQueue = new PendingMessageQueue(options.followUpMode ?? "one-at-a-time");
+    // New input ends running waits now instead of after them; the work they wait on keeps running.
+    this.steeringQueue.subscribe(() => {
+      if (this.steeringQueue.hasPending((message) => !isOpenClawSystemUpdateMessage(message))) {
+        this.toolInterruptions.interrupt();
+      }
+    });
     this.sessionId = options.sessionId;
     this.thinkingBudgets = options.thinkingBudgets;
     this.transport = options.transport ?? "auto";
@@ -267,7 +274,8 @@ export class Agent {
 
   /**
    * Queue a message for the active run. After its first tool starts, an assistant
-   * message's unstarted sequential tail can be skipped. Parallel batches always run.
+   * message's unstarted tail can be skipped. Waiting input runs a later parallel
+   * batch sequentially; an already launched parallel batch always runs.
    */
   steer(message: AgentMessage): void {
     this.admitSteeringMessage(message)();
@@ -332,8 +340,11 @@ export class Agent {
   }
 
   /** Request safe call cancellation without ending the active run. */
-  interruptTools() {
-    return this.toolInterruptions.interrupt();
+  interruptTools(): ToolInterruptionResult {
+    const { blocked } = this.toolInterruptions.status();
+    return blocked.length > 0
+      ? { status: "blocked", tools: blocked }
+      : this.toolInterruptions.interrupt();
   }
 
   /**
@@ -499,6 +510,7 @@ export class Agent {
       drainSteeringMessages,
       {
         peek: () => this.steeringQueue.peek(),
+        hasPendingInput: () => this.steeringQueue.hasUndeliveredInput(),
         subscribe: (listener) => this.steeringQueue.subscribe(listener),
         drainContext: () => [
           ...this.steeringQueue.drainContext(),

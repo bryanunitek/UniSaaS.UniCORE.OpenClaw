@@ -16,16 +16,19 @@ import {
   isUpdateRunTerminalNoticeText,
   renderUpdateRunNotice,
   type UpdateRunNoticeKind,
-} from "../infra/update-run-notice.js";
+} from "../infra/update-run-conversation-notice.js";
 import type { UpdateRunRecord } from "../infra/update-run-record.js";
 import {
+  recordUpdateRunPhaseAsync as recordUpdateRunPhase,
   recordUpdateRunStepAsync as recordUpdateRunStep,
   recordUpdateRunVerificationAsync as recordUpdateRunVerification,
 } from "../infra/update-run-write.async.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { sendGatewayLifecycleNotice } from "./server-restart-sentinel-notice.js";
+import { resolveUpdateNoticeDetails } from "./update-run-notice-links.js";
 import {
   authorizeUpdateRunNoticeTarget,
+  hasUpdateChatOrigin,
   recordUpdateRunNoticeSkipped,
   resolveUpdateRunNoticeTarget,
 } from "./update-run-notice-target.js";
@@ -69,22 +72,20 @@ export async function createUpdateRunNotifier(
   context: DeliveryQueueStateContext = captureDeliveryQueueStateContext(),
 ) {
   const env = context.workerContext.environment;
-  const noticeTarget =
-    target ??
-    (await resolveUpdateRunNoticeTarget({
-      cfg: getConfig(),
-      sessionKey: initial.origin.sessionKey,
-      explicitDeliveryContext: initial.origin.deliveryContext,
-      threadId: initial.origin.deliveryContext?.threadId,
-      env,
-    }));
+  const noticeTarget = !hasUpdateChatOrigin(initial)
+    ? { kind: "none" as const, reason: "no delivery target" }
+    : (target ??
+      (await resolveUpdateRunNoticeTarget({
+        cfg: getConfig(),
+        sessionKey: initial.origin.sessionKey,
+        explicitDeliveryContext: initial.origin.deliveryContext,
+        threadId: initial.origin.deliveryContext?.threadId,
+        env,
+      })));
   const { sessionKey } = initial.origin;
   // Update delivery belongs to the host and can outlive the requesting attempt.
   return (run: UpdateRunRecord, kind: UpdateRunNoticeKind) =>
     runWithoutOwnedSessionTranscriptWrites(async () => {
-      if (run.origin.noticeSurface === "app") {
-        return { delivered: false, owned: false };
-      }
       // Pre-park and later activation share one durable notice, never a fifth milestone.
       const milestone = kind === "parking" ? "activating" : kind;
       const noticeStep =
@@ -98,12 +99,6 @@ export async function createUpdateRunNotifier(
       if (recorded || noticeStep?.status === "skipped") {
         return { delivered: false, owned: recorded };
       }
-      const message = renderUpdateRunNotice(run, kind);
-      if (!message) {
-        return { delivered: false, owned: false };
-      }
-      const cfg = getConfig();
-      const currentTarget = authorizeUpdateRunNoticeTarget(cfg, noticeTarget);
       const recordNoticeStep = (status: "completed" | "skipped", detail?: string) =>
         recordUpdateRunStep(
           run.runId,
@@ -115,16 +110,53 @@ export async function createUpdateRunNotifier(
           },
           { env },
         );
+      const cfg = getConfig();
+      const currentTarget = authorizeUpdateRunNoticeTarget(cfg, noticeTarget);
+      const message = renderUpdateRunNotice(
+        run,
+        kind,
+        kind === "finished" && currentTarget.kind !== "none"
+          ? resolveUpdateNoticeDetails(
+              cfg,
+              currentTarget.kind === "internal" ? "internal" : "channel",
+            )
+          : undefined,
+      );
+      if (!message) {
+        return { delivered: false, owned: false };
+      }
+      const deliveryIntentId = `update-run-${milestone}:${run.runId}`;
+      if (kind === "finished") {
+        const custody = await findDeliveryIntentOwner(deliveryIntentId, undefined, context);
+        if (custody) {
+          // Every queue state retains this ID, including failed settlement. Only
+          // the queue may settle it; completion alone does not prove a send.
+          return { delivered: false, owned: true };
+        }
+      }
+      if (kind === "ack" && currentTarget.kind === "route") {
+        // Save the acknowledged route before the Gateway restarts.
+        await recordUpdateRunPhase(
+          run.runId,
+          run.phase,
+          {
+            origin: { deliveryContext: currentTarget.deliveryContext },
+          },
+          { env },
+        );
+      }
       if (currentTarget.kind === "none") {
-        await recordUpdateRunNoticeSkipped(run.runId, currentTarget.reason, env);
+        // An intermediate skip does not decide the final notice.
+        if (kind === "finished") {
+          await recordUpdateRunNoticeSkipped(run.runId, currentTarget.reason, env);
+        }
         if (kind !== "finished") {
           await recordNoticeStep("skipped", currentTarget.reason);
         }
-        return { delivered: false, owned: false };
+        return { delivered: false, owned: kind === "finished" };
       }
       // Admission, the watcher, and successor startup share permanent delivery
       // ownership. A repeated phase or sentinel revision cannot send a fifth message.
-      const deliveryIntentId = `update-run-${milestone}:${run.runId}`;
       let delivered: boolean;
       if (currentTarget.kind === "route") {
         delivered = await sendGatewayLifecycleNotice(
@@ -158,14 +190,18 @@ export async function createUpdateRunNotifier(
           log.warn(`update run notice append failed: ${notice.reason}`);
         }
       }
-      if (delivered && kind === "finished") {
-        await recordUpdateRunVerification(run.runId, { noticeDelivered: true }, { env });
-      }
       const custody =
         currentTarget.kind === "route"
           ? await findDeliveryIntentOwner(deliveryIntentId, undefined, context)
           : null;
-      const owned = delivered || custody?.status === "pending" || custody?.status === "completed";
+      const owned =
+        delivered ||
+        custody?.status === "pending" ||
+        custody?.status === "completed" ||
+        (kind === "finished" && custody?.status === "failed");
+      if (delivered && kind === "finished") {
+        await recordUpdateRunVerification(run.runId, { noticeDelivered: true }, { env });
+      }
       if (owned && kind !== "finished") {
         await recordNoticeStep("completed");
       }

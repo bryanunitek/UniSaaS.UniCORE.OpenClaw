@@ -118,6 +118,19 @@ export function invalidateSqliteSchemaFacts(database: DatabaseSync): void {
   invalidateSchemaFacts(database, true);
 }
 
+export function refreshAdmittedSqliteSchemaFacts(
+  database: DatabaseSync,
+): SqliteSchemaFacts | undefined {
+  const owner = owners.get(database);
+  if (!owner?.admitted || owner.authorizerActive) {
+    return undefined;
+  }
+  publishSqliteDatabaseSchemaChange(database);
+  owner.transactionBaseFacts = undefined;
+  invalidate(owner);
+  return getAdmittedSqliteSchemaFacts(database);
+}
+
 function invalidateSchemaFacts(
   database: DatabaseSync,
   publish: boolean,
@@ -669,8 +682,15 @@ export function admitSqliteSchema(
   if (!owner) {
     throw new Error("SQLite schema admission requires a connection tracked from native open");
   }
+  const previouslyAdmitted = owner.admitted;
   owner.admitted = true;
-  const facts = getAdmittedSqliteSchemaFacts(database, validateUserVersion);
+  let facts: SqliteSchemaFacts | undefined;
+  try {
+    facts = getAdmittedSqliteSchemaFacts(database, validateUserVersion);
+  } catch (error) {
+    owner.admitted = previouslyAdmitted;
+    throw error;
+  }
   // A captured or inherited catalog is not proof that its first publication settled.
   // Only initial readiness waits; later refreshes must keep lease workers independent.
   if (

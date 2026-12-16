@@ -432,8 +432,22 @@ const runMacos =
   !docsOnly &&
   isCanonicalRepository &&
   !releaseFastLane;
-// Older selected checkouts report only run_macos; retain their native Node coverage.
+const hasMacosNodePartitions = [1, 2].every((part) => hasPackageScript(`test:macos:ci:${part}`));
+const runMacosCleanup =
+  ordinaryPullRequest &&
+  !nativeGeneratedOnly &&
+  !docsOnly &&
+  isCanonicalRepository &&
+  !releaseFastLane &&
+  hasMacosNodePartitions &&
+  hasPackageScript("test:macos:ci:3") &&
+  changedPaths?.some((file) =>
+    /^src\/commands\/(?:cleanup-(?:path-dependencies|live-state|(?:workspace-)?plan|utils)|uninstall|reset)(?:\.test)?\.ts$/u.test(
+      file,
+    ),
+  );
 const runMacosNode =
+  runMacosCleanup ||
   runMacos ||
   (!ordinaryPullRequest &&
     !nativeGeneratedOnly &&
@@ -694,6 +708,7 @@ if (runtimePullRequest && runNodeFull) {
     includeReleaseOnlyRuntimeTests,
     includePrExemptRuntimeTests,
     selectionMode: nodeSelectionMode,
+    preferNamedTestFamilies: ordinaryPullRequest && !releaseGate && !fullUiPullRequest,
     adaptiveMarkdown:
       isCanonicalRepository &&
       compactPullRequest &&
@@ -737,15 +752,21 @@ const iosSimulatorSelection = resolveIosSimulatorTestSelection(changedPaths, {
       ? "compatibility target"
       : "scheduled, main, or release validation",
 });
-const onlyUnsharedUiE2eChanges =
+const canSelectExactUiTests =
   ordinaryPullRequest &&
   !fullUiPullRequest &&
   Array.isArray(selectedTestTargets) &&
-  changedPaths !== null &&
+  changedPaths !== null;
+const onlyUnsharedUiE2eChanges =
+  canSelectExactUiTests &&
   typeof changedNodeTestPlan.hasOnlyUnsharedUiE2eTestChanges === "function" &&
   changedNodeTestPlan.hasOnlyUnsharedUiE2eTestChanges(changedPaths);
+const onlyUnsharedUiUnitChanges =
+  canSelectExactUiTests &&
+  typeof changedNodeTestPlan.hasOnlyUnsharedUiUnitTestChanges === "function" &&
+  changedNodeTestPlan.hasOnlyUnsharedUiUnitTestChanges(changedPaths);
 const uiOwnerScope = {
-  unit: runUiTests && !onlyUnsharedUiE2eChanges,
+  unit: runUiTests && !onlyUnsharedUiE2eChanges && !onlyUnsharedUiUnitChanges,
   mocked: runControlUiE2e,
   browser: runBrowserExtensionE2e,
   realGateway: runUiRealGateway,
@@ -1201,7 +1222,16 @@ const postgresConformancePaths = [
   "src/state/openclaw-agent-*",
   "src/config/sessions/**",
   "src/agents/harness/context-engine-turn-outbox*",
-  "src/gateway/server*.ts",
+  // Shared bootstrap/lifecycle, database, cron, and harness inputs can change
+  // what runs against PostgreSQL. Older targets without test ownership keep the fallback.
+  ...(isPostgresConformanceTestTarget && ordinaryPullRequest && !releaseGate && !fullUiPullRequest
+    ? [
+        "src/gateway/server.ts",
+        "src/gateway/server-test-support.ts",
+        "src/gateway/server-{agent-database,agent-deletion,database,cron,start,close,shutdown,run-shutdown,lifecycle,reload,restart,update-sentinel,instance-runtime,runtime,core-runtime,kernel,live-state,shared,public,post-ready,sidecar}*.ts",
+        "src/gateway/server*.{test-support,test-helpers,test-harness,test-fixtures}.ts",
+      ]
+    : ["src/gateway/server*.ts"]),
   "src/gateway/server-methods/cron.ts",
   "src/gateway/server-methods/cron-add.ts",
   "src/gateway/server-methods/cron-run.ts",
@@ -1347,6 +1377,16 @@ const schemaReaderFloorPaths = [
   "scripts/lib/ts-guard-utils.mts",
   "src/infra/database-engine/schema-floor.ts",
   "src/infra/database-engine/adapters.ts",
+  "src/infra/database-engine/port.worker.ts",
+  "src/infra/database-engine/port-descriptor.ts",
+  "src/infra/database-engine/agent-port-descriptor.ts",
+  "src/infra/database-engine/agent-port-floor.ts",
+  "src/state/openclaw-agent-postgres-migrations.ts",
+  "src/state/openclaw-agent-db-session-migrations.ts",
+  "src/infra/state-migrations.agent-database-plan.ts",
+  "src/state/state-upgrade-databases.ts",
+  "src/state/openclaw-agent-schema-history.ts",
+  "src/state/openclaw-agent-db-metadata.ts",
   "src/state/openclaw-agent-db-metadata-write.ts",
   "src/state/openclaw-agent-db-schema-helpers.ts",
   "src/state/openclaw-agent-db-schema.ts",
@@ -1473,7 +1513,15 @@ const plannedUiRealGatewayShards =
   uiTestGroups &&
   (!frozenTarget || releaseGate) &&
   typeof uiTestPlan.createUiRealGatewayTestShards === "function"
-    ? uiTestPlan.createUiRealGatewayTestShards(uiTestGroups.e2e)
+    ? uiTestPlan.createUiRealGatewayTestShards(
+        uiTestGroups.e2e,
+        process.env,
+        releaseGate ||
+          (workflowEventName === "workflow_dispatch" &&
+            process.env.OPENCLAW_CI_TARGET_CONTEXT_TARGET === "true")
+          ? 3
+          : 2,
+      )
     : selectedTestTargets
       ? []
       : [{ shard: 1, shard_count: 1, run_desktop: true, groups: uiTestGroups?.e2e }];
@@ -1586,7 +1634,7 @@ const nodeTestShards = targetNodeTestShards
       !shard.requiresDist && splitRuntimeJobs
         ? testRuntimePolicy.ciTestShardRuntimes(shard, testRuntimeMode)
         : null;
-    // Node-hosted packaging, retained-import, and native filesystem proofs launch pinned Bun children.
+    // Some Node-hosted proofs launch pinned Bun children.
     const needsBunChild =
       !shard.requiresDist &&
       shardRequiresTests(
@@ -1595,6 +1643,7 @@ const nodeTestShards = targetNodeTestShards
           "test/scripts/bun-standalone-codegen.test.ts",
           "src/infra/update-retained-runtime-imports.process.test.ts",
           "src/agents/worktrees/filesystem-native.test.ts",
+          "src/process/terminal-pty-node.test.ts",
         ],
         (plan) =>
           plan.configs?.some((config) =>
@@ -1602,6 +1651,7 @@ const nodeTestShards = targetNodeTestShards
               goToolingConfig,
               "test/vitest/vitest.infra.config.ts",
               "test/vitest/vitest.agents-support.config.ts",
+              "test/vitest/vitest.process.config.ts",
             ].includes(config),
           ),
       );
@@ -1731,6 +1781,11 @@ const nodeTestShards = targetNodeTestShards
         ["test/e2e/qa-lab/runtime/codex-native-command-auth.e2e.test.ts"],
         (plan) => plan.configs?.includes("test/vitest/vitest.e2e.config.ts") ?? false,
       ),
+      requires_strace: shardRequiresTests(
+        shard,
+        ["src/agents/code-mode-node.test.ts"],
+        (plan) => plan.configs?.includes("test/vitest/vitest.agents-core.config.ts") ?? false,
+      ),
       requires_sandbox_image: shardRequiresTests(
         shard,
         [
@@ -1749,6 +1804,7 @@ const nodeTestShards = targetNodeTestShards
         "requires_go",
         "requires_ripgrep",
         "requires_native_secret_service",
+        "requires_strace",
         "requires_sandbox_image",
       ]) {
         if (row[key] === false) {
@@ -2187,14 +2243,15 @@ const manifest = {
   run_macos_node: runMacosNode,
   macos_node_matrix: createMatrix(
     runMacosNode
-      ? [1, 2].every((part) => hasPackageScript(`test:macos:ci:${part}`))
-        ? (hasPackageScript("test:macos:ci:3") ? [1, 2, 3] : [1, 2]).map((part) => ({
-            check_name: `macos-node-${part}`,
-            runtime: "node",
-            task: `test-${part}`,
-          }))
-        : // Historical targets keep their complete native suite in one job.
-          [{ check_name: "macos-node", runtime: "node", task: "test" }]
+      ? hasMacosNodePartitions
+        ? (runMacosCleanup ? [3] : hasPackageScript("test:macos:ci:3") ? [1, 2, 3] : [1, 2]).map(
+            (part) => ({
+              check_name: `macos-node-${part}`,
+              runtime: "node",
+              task: `test-${part}`,
+            }),
+          )
+        : [{ check_name: "macos-node", runtime: "node", task: "test" }]
       : [],
   ),
   run_macos_swift: runMacosSwift,

@@ -44,6 +44,11 @@ const loadInteractionsStream = createLazyRuntimeSurface(
   (runtime) => runtime.createGoogleInteractionsTransportStreamFn(),
 );
 
+const loadPlanUsage = createLazyRuntimeSurface(
+  () => import("./plan-usage.js"),
+  (runtime) => runtime.fetchGooglePlanUsage,
+);
+
 export function buildGoogleProvider(): ProviderPlugin {
   return {
     ...googleProviderDiscovery,
@@ -67,7 +72,7 @@ export function buildGoogleProvider(): ProviderPlugin {
           choiceId: "gemini-api-key",
           choiceLabel: "Gemini API key",
           groupId: "google",
-          groupLabel: "Google (Google AI Ultra plan or Gemini API key)",
+          groupLabel: "Google",
           groupHint: "Sign in with Google to use Gemini models",
         },
       }),
@@ -196,8 +201,15 @@ export function buildGoogleProvider(): ProviderPlugin {
     // Google AI Ultra plan sign-in: an OAuth credential always runs on the plan route.
     formatApiKey: formatGoogleOauthApiKey,
     refreshOAuth: refreshGooglePlanCredential,
-    // Google publishes no usage endpoint for either the plan or API keys.
-    resolveUsageAuth: ({ provider }) => (provider === "google" ? { handled: true } : undefined),
+    resolveUsageAuth: async (ctx) => {
+      if (ctx.provider !== "google") {
+        return undefined;
+      }
+      const auth = await ctx.resolveOAuthToken();
+      return auth?.subscriptionType === "google-ai-ultra" ? auth : { handled: true };
+    },
+    fetchUsageSnapshot: async (ctx) =>
+      ctx.provider === "google" ? await (await loadPlanUsage())(ctx) : undefined,
     classifyFailoverReason: (ctx) =>
       classifyGooglePlanError(ctx) ?? GOOGLE_GEMINI_PROVIDER_HOOKS.classifyFailoverReason(ctx),
     formatUserFacingError: formatGooglePlanError,

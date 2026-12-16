@@ -11,6 +11,7 @@ import {
   logSessionOwnershipLookupFailure,
   renderSessionVisibilityDenial,
   sessionOwnershipLookupDenied,
+  type SessionCreatorReads,
   type SessionVisibilityDecision,
   type SessionVisibilityDecisionPresentationAction,
 } from "../../plugin-sdk/session-visibility-internal.js";
@@ -79,6 +80,9 @@ function readDescribedSessionVisibilityRow(value: unknown): DescribedSessionVisi
       ? value.childOwnerSessionKeys.filter((owner): owner is string => typeof owner === "string")
       : undefined,
     sessionId: normalizeOptionalString(value.sessionId),
+    // The Gateway's sharing owner gives an identified, non-admin reader "owner" only for sessions they created.
+    requesterCreated: value.sharingRole === "owner",
+    chatType: normalizeOptionalString(value.chatType),
   };
 }
 
@@ -204,38 +208,40 @@ export async function runSessionToolActionWithConflictReceipt<T>(params: {
   }
 }
 
-/** Check one prepared target without re-listing the requester's spawned sessions. */
-export async function resolveSessionToolAccess(params: {
+type SessionToolAccessParams = {
   action: Exclude<SessionAccessAction, "list">;
-  watch?: boolean;
   displayAction?: SessionAccessAction | "search";
   requesterAgentId: string;
   requesterSessionKey: string;
   sessionReadScopeKey?: string;
   sessionReadAgentOnly?: boolean;
   mainSessionKey?: string;
+  allowCurrentAlias?: boolean;
   authorizationTargetSessionKey?: string;
   targetAgentId: string;
   targetSessionKey: string;
   requesterOwned: boolean;
   visibility: SessionToolsVisibility;
   a2aPolicy: AgentToAgentPolicy;
+  /** Set by `resolveSessionReadToolContext` for read actions only. */
+  creatorReads?: SessionCreatorReads;
   readConfig?: () => OpenClawConfig;
   sandboxed?: boolean;
   callGateway?: AgentToolGatewayRequestCaller;
-}): Promise<
-  SessionVisibilityDecision & {
-    assertCurrent?: () => void;
-    basis?: "scoped-grant" | "parent-lineage" | "live-controller";
-  }
-> {
-  const authorizationTargetSessionKey =
-    params.authorizationTargetSessionKey ?? params.targetSessionKey;
-  const deny = (denial: SessionToolAccessDenied) => {
+};
+type SessionToolAccessResult = SessionVisibilityDecision & {
+  assertCurrent?: () => void;
+  basis?: "scoped-grant" | "parent-lineage" | "live-controller";
+};
+
+export function resolveSessionToolAccess(
+  params: SessionToolAccessParams,
+): Promise<SessionToolAccessResult> {
+  return resolveSessionAccess(params, (denial) => {
     recordAdmittedSessionDecision({
       action: params.displayAction ?? params.action,
       targetAgentId: params.targetAgentId,
-      targetSessionKey: authorizationTargetSessionKey,
+      targetSessionKey: params.authorizationTargetSessionKey ?? params.targetSessionKey,
       outcome: "denied",
       reasonCode: denial.reasonCode,
       coverageState: denial.missingEvidence.length > 0 ? "unknown" : "enforced",
@@ -246,7 +252,21 @@ export async function resolveSessionToolAccess(params: {
       decisionBoundary: "session-tool.access",
     });
     return denial;
-  };
+  });
+}
+
+export function resolveSessionVisibilityAccess(
+  params: SessionToolAccessParams,
+): Promise<SessionToolAccessResult> {
+  return resolveSessionAccess(params, (denial) => denial);
+}
+
+async function resolveSessionAccess(
+  params: SessionToolAccessParams,
+  deny: (denial: SessionToolAccessDenied) => SessionToolAccessDenied,
+): Promise<SessionToolAccessResult> {
+  const authorizationTargetSessionKey =
+    params.authorizationTargetSessionKey ?? params.targetSessionKey;
   if (
     params.sessionReadScopeKey ||
     (params.sessionReadAgentOnly && params.targetAgentId !== params.requesterAgentId)
@@ -258,6 +278,7 @@ export async function resolveSessionToolAccess(params: {
       defaultAgentId: params.targetAgentId,
       requesterAgentId: params.requesterAgentId,
       requesterSessionKey: params.sessionReadScopeKey ?? params.requesterSessionKey,
+      allowCurrentAlias: params.allowCurrentAlias,
       sessionReadAgentOnly: params.sessionReadAgentOnly,
       visibility: params.sessionReadScopeKey ? "self" : params.visibility,
       a2aPolicy: params.a2aPolicy,
@@ -283,6 +304,7 @@ export async function resolveSessionToolAccess(params: {
       defaultAgentId: params.targetAgentId,
       requesterAgentId: params.requesterAgentId,
       requesterSessionKey: params.requesterSessionKey,
+      allowCurrentAlias: params.allowCurrentAlias,
       mainSessionKey: cfg
         ? resolveSandboxedSessionToolContext({
             cfg,
@@ -292,20 +314,23 @@ export async function resolveSessionToolAccess(params: {
           }).mainSessionKey
         : params.mainSessionKey,
       explicitTargetAgentOwnership: !parseAgentSessionKey(authorizationTargetSessionKey),
-      watch: params.watch,
       visibility: cfg
         ? resolveEffectiveSessionToolsVisibility({ cfg, sandboxed: params.sandboxed === true })
         : params.visibility,
       a2aPolicy: cfg
         ? createAgentToAgentPolicy(cfg, { sandboxed: params.sandboxed })
         : params.a2aPolicy,
+      creatorReads: params.creatorReads,
     });
   };
-  const check = (requesterOwned: boolean) =>
+  // The pre-check assumes the best case: a row the requester owns or created.
+  // The described row below decides.
+  const check = (requesterOwned: boolean, requesterCreated = false) =>
     createChecker().check({
       key: authorizationTargetSessionKey,
       agentId: params.targetAgentId,
       ...(requesterOwned ? { spawnedBy: params.requesterSessionKey } : {}),
+      ...(requesterCreated ? { requesterCreated } : {}),
     });
   const finish = (requesterOwned: boolean) => {
     const decision = check(requesterOwned);
@@ -346,10 +371,13 @@ export async function resolveSessionToolAccess(params: {
   if (initial.allowed && !prepareLineage) {
     return finish(false);
   }
-  const requesterOwnedAccess = check(true);
-  // Ownership proof can only widen tree visibility; do not let an operational
+  const requesterOwnedAccess = check(true, true);
+  // Ownership or creator proof can only widen tree visibility; do not let an operational
   // lookup failure replace a deterministic self/A2A policy denial.
-  if (!requesterOwnedAccess.allowed) {
+  if (
+    !requesterOwnedAccess.allowed &&
+    requesterOwnedAccess.reasonCode !== "creator_read_shared_audience"
+  ) {
     return initial.allowed ? finish(false) : deny(initial);
   }
   if (authorizationTargetSessionKey === params.targetSessionKey) {
@@ -384,7 +412,7 @@ export async function resolveSessionToolAccess(params: {
         const parentLineage =
           relationshipOwned &&
           (row.parentSessionKey ?? row.spawnedBy) === params.requesterSessionKey;
-        // Do not narrow an independently authorized peer send/watch to a temporary control grant.
+        // Do not narrow an independently authorized peer send to a temporary control grant.
         if (initial.allowed && !parentLineage) {
           return finish(false);
         }

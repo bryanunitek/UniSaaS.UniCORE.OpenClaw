@@ -52,6 +52,18 @@ extension [OpenClawChatMessage] {
 }
 
 extension OpenClawChatViewModel {
+    fileprivate var addSnapshot: ChatComposerAddCapabilities {
+        self.composerAddCapabilities(entry: self.currentSessionEntry())
+    }
+
+    fileprivate var createIssueEnabled: Bool? {
+        let add = self.addSnapshot
+        guard let connector = add.catalog.connectors.first(where: { $0.name == "github" }),
+              let tool = connector.tools.first(where: { $0.name == "create_issue" })
+        else { return nil }
+        return add.switches.toolEnabled(tool, server: connector.name)
+    }
+
     fileprivate func waitForPendingSessionSettings(
         in sessionKey: String,
         canonicalSessionKey: String? = nil,
@@ -1937,7 +1949,7 @@ struct ChatViewModelTests {
             vm.progressCardStoreAvailable = nil
             return vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
                 sessionkey: "main",
-                revision: AnyCodable(1))))
+                revision: 1)))
         }
         await refresh?.value
         #expect(await MainActor.run { vm.progressCardStoreAvailable == false })
@@ -2007,7 +2019,7 @@ struct ChatViewModelTests {
         let refresh = await MainActor.run {
             vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
                 sessionkey: "agent:main:main",
-                revision: AnyCodable(1))))
+                revision: 1)))
         }
         await refresh?.value
         #expect(await MainActor.run { vm.progressCard?.revision == 1 })
@@ -2033,7 +2045,7 @@ struct ChatViewModelTests {
         let refresh = await MainActor.run {
             vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
                 sessionkey: "agent:main:main",
-                revision: AnyCodable(NSNull()))))
+                revision: nil)))
         }
 
         await refresh?.value
@@ -2055,7 +2067,7 @@ struct ChatViewModelTests {
         let refresh = await MainActor.run {
             vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
                 sessionkey: "main",
-                revision: AnyCodable(4))))
+                revision: 4)))
         }
 
         await refresh?.value
@@ -2077,7 +2089,7 @@ struct ChatViewModelTests {
         await MainActor.run {
             vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
                 sessionkey: "agent:main:other",
-                revision: AnyCodable(6))))
+                revision: 6)))
         }
 
         #expect(await MainActor.run { vm.progressCard?.revision } == 5)
@@ -2152,7 +2164,7 @@ struct ChatViewModelTests {
         let failedRefresh = await MainActor.run {
             vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
                 sessionkey: "agent:main:main",
-                revision: AnyCodable(4))))
+                revision: 4)))
         }
         await failedRefresh?.value
         #expect(await fetchCalls.current() == 2)
@@ -2163,7 +2175,7 @@ struct ChatViewModelTests {
         let restoredRefresh = await MainActor.run {
             vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
                 sessionkey: "agent:main:main",
-                revision: AnyCodable(5))))
+                revision: 5)))
         }
         await restoredRefresh?.value
         #expect(await MainActor.run { vm.progressCard?.revision == 4 })
@@ -2203,12 +2215,12 @@ struct ChatViewModelTests {
         #expect(vm.errorText == OpenClawChatTransportUpgradeMessage.progressCardAgentScope)
 
         await vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
-            sessionkey: "agent:research:global", revision: AnyCodable(2))))?.value
+            sessionkey: "agent:research:global", revision: 2)))?.value
         #expect(vm.progressCard?.revision == 2)
         #expect(vm.errorText == nil)
         vm.errorText = "Unrelated chat action failed"
         await vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
-            sessionkey: "agent:research:global", revision: AnyCodable(3))))?.value
+            sessionkey: "agent:research:global", revision: 3)))?.value
         #expect(vm.progressCard?.revision == 3)
         #expect(vm.errorText == "Unrelated chat action failed")
     }
@@ -2385,7 +2397,7 @@ struct ChatViewModelTests {
         let before = await calls.current()
         // A different ordinary row has the same wire key and can emit this clear.
         let refresh = vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
-            sessionkey: "agent:main:global", revision: AnyCodable(NSNull()))))
+            sessionkey: "agent:main:global", revision: nil)))
         _ = try #require(vm.progressCard)
         await refresh?.value
         #expect(await calls.current() == before + 1)
@@ -2441,15 +2453,15 @@ struct ChatViewModelTests {
         #expect(vm.sessionKey == "agent:research:workbench")
         for owner in ["main", "research"] {
             await vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
-                sessionkey: "agent:\(owner):global", revision: AnyCodable(2))))?.value
+                sessionkey: "agent:\(owner):global", revision: 2)))?.value
         }
         #expect(vm.progressCard?.revision == 2)
         #expect(await calls.current() == 2)
         vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
-            sessionkey: "agent:main:global", revision: AnyCodable(NSNull()))))
+            sessionkey: "agent:main:global", revision: nil)))
         #expect(vm.progressCard?.revision == 2)
         await vm.handleTransportEvent(.progressCardChanged(ProgressCardChangedEvent(
-            sessionkey: "agent:research:global", revision: AnyCodable(NSNull()))))?.value
+            sessionkey: "agent:research:global", revision: nil)))?.value
         #expect(vm.progressCard?.revision == 3)
     }
 
@@ -2919,6 +2931,7 @@ struct ChatViewModelTests {
         #expect(viewModel.questionExpiryTasks[model.id] == nil)
         #expect(viewModel.questionExpiryDeadlines[model.id] == nil)
         #expect(future.status() == .pending)
+        #expect(viewModel.liveTurn.questionID == future.id)
         #expect(future.selectedOptions["choice"] == ["Two"])
         #expect(viewModel.pendingQuestionAttentionRequests.map(\.id) == [future.id])
         await refresh.value
@@ -3103,10 +3116,16 @@ struct ChatViewModelTests {
             })
         let viewModel = OpenClawChatViewModel(sessionKey: "main", transport: transport)
         viewModel.upsertQuestion(chatQuestionRecord(id: "ask_missing"))
+        #expect(viewModel.liveTurn.questionID == "ask_missing")
 
         await viewModel.refreshQuestions()
 
         #expect(viewModel.questionCards[0].status() == .unavailable)
+        let turn = viewModel.liveTurn
+        #expect(turn.question == nil)
+        #expect(turn.questionID == nil)
+        #expect(turn.questionOptions.isEmpty)
+        #expect(await viewModel.answerLiveQuestion(id: "ask_missing", optionNumber: 1) == false)
         #expect(viewModel.questionCards[0].terminalSummaryText(
             for: viewModel.questionCards[0].record.questions[0]) == "Unavailable")
 
@@ -3295,6 +3314,59 @@ struct ChatViewModelTests {
 
         #expect(await listCalls.current() == 4)
         #expect(viewModel.questionRefreshRetryTask == nil)
+    }
+
+    @Test @MainActor func `live question expiry advances to valid answer`() async throws {
+        let sent = Mutex<[String]>([])
+        let transport = TestChatTransport(
+            historyResponses: [],
+            listQuestionsHook: { [chatQuestionRecord(id: "next")] },
+            resolveQuestionHook: { id, answers, _ in
+                sent.withLock { $0.append(id) }
+                #expect(answers == ["choice": ["Two"]])
+                return QuestionAnswers(answers: ["choice": AnyCodable(["Two"])])
+            })
+        let model = OpenClawChatViewModel(sessionKey: "main", transport: transport)
+        defer { model.detachTransport() }
+        model.upsertQuestion(chatQuestionRecord(id: "old", expiresAtMs: 3_000_000_000_000))
+        model.upsertQuestion(chatQuestionRecord(id: "next"))
+        let card = try #require(model.questionCards.first)
+        card.toggleOption(questionID: "choice", value: "One")
+        let changed = Mutex(false)
+        let initial = withObservationTracking { model.liveTurn } onChange: { changed.withLock { $0 = true } }
+        try #require(initial.questionID == "old")
+        model.expireQuestionIfNeeded(card, at: Date(timeIntervalSince1970: 3_000_000_000))
+        try #require(card.status() == .expired)
+        #expect(changed.withLock { $0 })
+        #expect(model.liveTurn.questionID == "next")
+        let stale = await model.answerLiveQuestion(id: "old", optionNumber: 1)
+        #expect(!stale)
+        #expect(sent.withLock { $0.isEmpty })
+        let valid = await model.answerLiveQuestion(id: "next", optionNumber: 2)
+        #expect(valid)
+        #expect(sent.withLock { $0 } == ["next"])
+        #expect(model.liveTurn.questionID == nil)
+    }
+
+    @Test @MainActor func `live question stays visible during submission without accepting another tap`() async throws {
+        let model = OpenClawChatViewModel(sessionKey: "main", transport: TestChatTransport(historyResponses: []))
+        defer { model.detachTransport() }
+        model.upsertQuestion(chatQuestionRecord(id: "other", sessionKey: "another"))
+        model.upsertQuestion(chatQuestionRecord(id: "sending"))
+        let card = try #require(model.visibleQuestionCards.first)
+        card.toggleOption(questionID: "choice", value: "One")
+        let initial = model.liveTurn
+        try #require(initial.questionID == card.id)
+        let unrelated = await model.answerLiveQuestion(id: "other", optionNumber: 1)
+        #expect(!unrelated)
+        try #require(card.beginSubmission() != nil)
+        #expect(model.liveTurn.questionID == initial.questionID)
+        #expect(model.liveTurn.questionOptions == initial.questionOptions)
+        let duplicate = await model.answerLiveQuestion(id: card.id, optionNumber: 1)
+        #expect(!duplicate)
+        card.failSubmission("Try again")
+        #expect(model.liveTurn.questionID == card.id)
+        #expect(card.status() == .pending)
     }
 
     @Test @MainActor func `visible questions filter by current session`() {
@@ -8668,9 +8740,7 @@ struct ChatViewModelTests {
         try await loadAndWaitBootstrap(vm: vm)
         await vm.loadComposerCapabilities()
 
-        #expect(await MainActor.run {
-            !vm.composerToolEnabled(server: "github", tool: "create_issue")
-        })
+        #expect(await vm.createIssueEnabled == false)
         await MainActor.run { vm.toggleComposerConnector(connector) }
         await vm.waitForPendingSessionSettings(for: vm.currentModelPatchTarget())
         #expect(await transport.sessionSettingsPatches().count == 1)
@@ -8687,9 +8757,7 @@ struct ChatViewModelTests {
         let patches = await transport.sessionSettingsPatches()
         #expect((patches[0].toolOverrides ?? nil)?.mcpServers["github"] == false)
         #expect((patches[1].toolOverrides ?? nil)?.mcpToolsDeny["github"] == nil)
-        #expect(await MainActor.run {
-            vm.composerToolEnabled(server: "github", tool: "create_issue")
-        })
+        #expect(await vm.createIssueEnabled == true)
 
         await MainActor.run { vm.clearComposerToolOverrides() }
         await vm.waitForPendingSessionSettings(for: vm.currentModelPatchTarget())
@@ -8726,25 +8794,19 @@ struct ChatViewModelTests {
         try await loadAndWaitBootstrap(vm: vm)
         await vm.loadComposerCapabilities()
 
-        #expect(await MainActor.run {
-            !vm.composerToolEnabled(server: "github", tool: "create_issue")
-        })
+        #expect(await vm.createIssueEnabled == false)
         await MainActor.run { vm.toggleComposerTool(server: "github", tool: "create_issue") }
         await vm.waitForPendingSessionSettings(for: vm.currentModelPatchTarget())
         #expect(await transport.sessionSettingsPatches().count == 1)
         #expect(await MainActor.run { !vm.composerCapabilityMutationDisabled })
-        #expect(await MainActor.run {
-            vm.composerToolEnabled(server: "github", tool: "create_issue")
-        })
+        #expect(await vm.createIssueEnabled == true)
         #expect(await transport.sessionSettingsPatches()[0].toolOverrides == .some(nil))
 
         await MainActor.run { vm.toggleComposerTool(server: "github", tool: "create_issue") }
         await vm.waitForPendingSessionSettings(for: vm.currentModelPatchTarget())
         #expect(await transport.sessionSettingsPatches().count == 2)
         #expect(await MainActor.run { !vm.composerCapabilityMutationDisabled })
-        #expect(await MainActor.run {
-            !vm.composerToolEnabled(server: "github", tool: "create_issue")
-        })
+        #expect(await vm.createIssueEnabled == false)
         let denialPatches = await transport.sessionSettingsPatches()
         #expect((denialPatches[1].toolOverrides ?? nil)?
             .mcpToolsDeny["github"] == ["create_issue"])
@@ -8753,9 +8815,7 @@ struct ChatViewModelTests {
         await vm.waitForPendingSessionSettings(for: vm.currentModelPatchTarget())
         #expect(await transport.sessionSettingsPatches().count == 3)
         #expect(await MainActor.run { !vm.composerCapabilityMutationDisabled })
-        #expect(await MainActor.run {
-            vm.composerToolEnabled(server: "github", tool: "create_issue")
-        })
+        #expect(await vm.createIssueEnabled == true)
     }
 
     @Test func `unrelated sparse override preserves effective tool denial`() async throws {
@@ -8787,9 +8847,7 @@ struct ChatViewModelTests {
         try await loadAndWaitBootstrap(vm: vm, sessionId: "sess-main")
         await vm.loadComposerCapabilities()
 
-        #expect(await MainActor.run {
-            !vm.composerToolEnabled(server: "github", tool: "create_issue")
-        })
+        #expect(await vm.createIssueEnabled == false)
         await MainActor.run { vm.toggleComposerTool(server: "github", tool: "create_issue") }
         await vm.waitForPendingSessionSettings(for: vm.currentModelPatchTarget())
         #expect(await transport.sessionSettingsPatches().count == 1)
@@ -8836,16 +8894,14 @@ struct ChatViewModelTests {
         try await loadAndWaitBootstrap(vm: vm)
         await vm.loadComposerCapabilities()
 
-        #expect(await MainActor.run {
-            !vm.composerToolEnabled(server: "github", tool: "create_issue")
-        })
+        #expect(await vm.createIssueEnabled == false)
 
         await MainActor.run { vm.toggleComposerTool(server: "github", tool: "create_issue") }
         await vm.waitForPendingSessionSettings(for: vm.currentModelPatchTarget())
         #expect(await transport.sessionSettingsPatches().count == 1)
         #expect(await MainActor.run {
             !vm.composerCapabilityMutationDisabled &&
-                vm.composerToolEnabled(server: "github", tool: "create_issue")
+                vm.createIssueEnabled == true
         })
         #expect(await transport.sessionSettingsPatches()[0].toolOverrides == .some(nil))
 
@@ -8854,7 +8910,7 @@ struct ChatViewModelTests {
         #expect(await transport.sessionSettingsPatches().count == 2)
         #expect(await MainActor.run {
             !vm.composerCapabilityMutationDisabled &&
-                !vm.composerToolEnabled(server: "github", tool: "create_issue")
+                vm.createIssueEnabled == false
         })
         #expect(await (transport.sessionSettingsPatches()[1].toolOverrides ?? nil)?
             .mcpToolsDeny["github"] == ["create_issue"])
@@ -8864,7 +8920,7 @@ struct ChatViewModelTests {
         #expect(await transport.sessionSettingsPatches().count == 3)
         #expect(await MainActor.run {
             !vm.composerCapabilityMutationDisabled &&
-                vm.composerToolEnabled(server: "github", tool: "create_issue")
+                vm.createIssueEnabled == true
         })
         #expect(await transport.sessionSettingsPatches()[2].toolOverrides == .some(nil))
     }
@@ -9170,61 +9226,112 @@ struct ChatViewModelTests {
         #expect(await calls.current() == 2)
     }
 
-    @Test func `composer capabilities fail closed and discard a stale catalog`() async throws {
+    @Test @MainActor func `composer capabilities fail closed and discard a stale catalog`() async throws {
         let gate = AsyncGate()
-        let calls = AsyncCounter()
+        let mainLoads = AsyncCounter()
         let loadedCatalog = OpenClawChatComposerCapabilityCatalog(
             sessionSettingsAvailable: true,
-            webSearchBaseEnabled: true,
             skills: [OpenClawChatComposerSkill(
                 key: "stale",
                 name: "Stale",
                 baseEnabled: true,
                 missingDependencies: false,
                 blocked: false)],
+            connectors: [OpenClawChatComposerConnector(name: "photos", baseEnabled: true, tools: [])],
             skillsAvailable: true,
+            connectorsAvailable: true,
             permissionMutationAvailable: true,
-            toolOverrideMutationAvailable: false,
-            canSelectFullPermission: false)
+            canSelectFullPermission: true)
+        let otherCatalog = OpenClawChatComposerCapabilityCatalog(sessionSettingsAvailable: true, skillsAvailable: true)
         let (transport, vm) = await makeViewModel(
-            historyResponses: [historyPayload(), historyPayload()],
+            historyResponses: [historyPayload(), historyPayload(sessionKey: "other", sessionId: "sess-other")],
             sessionsResponses: [sessionsResponse([
                 sessionEntry(key: "main", updatedAt: 2, permissionMode: .guarded),
                 sessionEntry(key: "other", updatedAt: 1, permissionMode: .readOnly),
             ])],
-            composerCapabilityCatalogHook: { _, _ in
-                if await calls.increment() > 1 {
-                    await gate.wait()
-                }
+            composerCapabilityCatalogHook: { key, _ in
+                if key == "other" { return otherCatalog }
+                if await mainLoads.increment() == 2 { await gate.wait() }
                 return loadedCatalog
             })
         try await loadAndWaitBootstrap(vm: vm)
-        await vm.loadComposerCapabilities()
-        #expect(await MainActor.run { vm.composerCapabilityCatalog.skills.map(\.key) == ["stale"] })
+        await waitForObservedState { vm.composerCapabilityCatalog.skillsAvailable }
+        #expect(vm.composerCapabilityCatalog.skills.map(\.key) == ["stale"])
 
         let load = Task { await vm.loadComposerCapabilities(force: true) }
-        await calls.wait { $0 >= 2 }
-        #expect(await calls.current() == 2)
-        #expect(await MainActor.run {
-            vm.composerCapabilityCatalog.skills.isEmpty && vm.composerCapabilityMutationDisabled
-        })
-        await MainActor.run { vm.selectComposerPermissionMode(.full) }
-        try await Task.sleep(for: .milliseconds(20))
+        await mainLoads.wait { $0 >= 2 }
+        #expect(vm.composerCapabilityCatalog.skills.isEmpty && vm.composerCapabilityMutationDisabled)
+        let refreshing = vm.addSnapshot
+        #expect(refreshing.rows?.skills == true && refreshing.rows?.connectors == true &&
+            refreshing.catalog == loadedCatalog)
+        vm.selectComposerPermissionMode(.full)
+        await vm.waitForPendingSessionSettings(for: vm.currentModelPatchTarget())
         #expect(await transport.sessionSettingsPatches().isEmpty)
 
-        await MainActor.run { vm.switchSession(to: "other") }
-        #expect(await MainActor.run {
-            vm.composerCapabilityCatalog.skills.isEmpty && vm.composerCapabilityMutationDisabled
-        })
+        vm.switchSession(to: "other")
+        #expect(vm.composerCapabilityCatalog.skills.isEmpty && vm.composerCapabilityMutationDisabled)
+        let switched = vm.addSnapshot
+        #expect(switched.rows == nil && switched.catalog.connectors.isEmpty)
+
+        // Let the new session load first so the old reply would overwrite a known catalog.
+        await waitForObservedState { vm.composerCapabilityCatalog.skillsAvailable }
         await gate.open()
         await load.value
-
-        #expect(await MainActor.run { vm.composerCapabilityCatalog.skills.isEmpty })
-        await MainActor.run {
-            vm.selectComposerPermissionMode(.full)
-            vm.toggleComposerWebSearch()
-        }
+        #expect(vm.composerCapabilityCatalog == otherCatalog)
+        vm.selectComposerPermissionMode(.full)
+        vm.toggleComposerWebSearch()
+        await vm.waitForPendingSessionSettings(for: vm.currentModelPatchTarget())
         #expect(await transport.sessionSettingsPatches().isEmpty)
+    }
+
+    @Test func `Add distinguishes unavailable shortcuts from a recoverable catalog failure`() async throws {
+        let failed = "Could not load Skills. Try again."
+        let catalog = OpenClawChatComposerCapabilityCatalog(
+            sessionSettingsAvailable: true,
+            skillsAvailable: true,
+            connectorsAvailable: true)
+        let partial = OpenClawChatComposerCapabilityCatalog(
+            sessionSettingsAvailable: true,
+            connectors: [OpenClawChatComposerConnector(name: "photos", baseEnabled: true, tools: [])],
+            connectorsAvailable: true,
+            loadFailureMessage: failed)
+        let calls = AsyncCounter()
+        let gate = AsyncGate()
+        let (_, vm) = await makeViewModel(
+            historyResponses: [historyPayload()],
+            composerCapabilityCatalogHook: { _, _ in
+                switch await calls.increment() {
+                case 1: return catalog
+                case 2: return partial
+                default:
+                    await gate.wait()
+                    return catalog
+                }
+            })
+        try await loadAndWaitBootstrap(vm: vm)
+        await vm.loadComposerCapabilities()
+        #expect(await MainActor.run {
+            let add = vm.addSnapshot
+            return add.rows?.skills == false && add.rows?.connectors == false &&
+                add.catalog.loadFailureMessage == nil
+        })
+
+        await vm.loadComposerCapabilities(force: true)
+        #expect(await MainActor.run {
+            let add = vm.addSnapshot
+            return add.rows?.skills == false && add.rows?.connectors == true &&
+                add.catalog.loadFailureMessage == failed
+        })
+
+        let retry = Task { await vm.loadComposerCapabilities(force: true) }
+        await calls.wait { $0 >= 3 }
+        #expect(await MainActor.run {
+            let add = vm.addSnapshot
+            return add.loading && add.catalog.loadFailureMessage == failed
+        })
+        await gate.open()
+        await retry.value
+        #expect(await MainActor.run { vm.addSnapshot.catalog.loadFailureMessage == nil })
     }
 
     @Test func `compact trigger compacts session and reloads history`() async throws {
@@ -9538,13 +9645,14 @@ struct ChatViewModelTests {
     }
 
     @Test(arguments: ["/models", "/login"])
-    @MainActor func `older Gateway guidance keeps slash commands usable`(command: String) async throws {
+    @MainActor func `older Gateway leaves the composer quiet and slash commands usable`(command: String) async throws {
         let (transport, vm) = await makeViewModel(historyResponses: [historyPayload()])
         try await loadAndWaitBootstrap(vm: vm)
         await vm.fetchModels()
 
-        #expect(vm.modelCatalogMessage ==
-            "Update your Gateway to use session model choices. Slash commands are still available.")
+        #expect(vm.modelCatalogMessage == nil)
+        #expect(vm.modelCatalogIssue == .unsupportedGateway)
+        #expect(!vm.showsModelPicker)
         #expect(!vm.showsThinkingPicker)
         #expect(!vm.selectedModelSupportsFastMode)
         let context = await vm.modelSignInContext()

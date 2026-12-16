@@ -37,6 +37,12 @@ export const MALFORMED_STREAMING_FRAGMENT_ERROR_MESSAGE =
   "OpenClaw transport error: malformed_streaming_fragment";
 export const POSSIBLE_TOOL_SIDE_EFFECTS_NOTE =
   "Note: some tool actions may have already been executed — please verify before retrying.";
+export function formatRoleOrderingError(raw: string): string | undefined {
+  return /incorrect role information|roles must alternate/i.test(raw)
+    ? "Message ordering conflict - please try again. If this persists, use /new to start a fresh session."
+    : undefined;
+}
+
 export const CONTEXT_OVERFLOW_ERROR_MESSAGE =
   "Context overflow: prompt too large for the model. Try /reset (or /new) to start a fresh session, or use a larger-context model.";
 /** Keep actionable serving-limit guidance beside the generic overflow copy. */
@@ -76,9 +82,11 @@ export function isProviderRefusalNoticeText(text: string): boolean {
   );
 }
 
+export const PROVIDER_CYBER_POLICY_ERROR_CODE = "cyber_policy";
+
 /** User-facing copy for the exact provider code; never use it for retry decisions. */
 export function formatProviderCyberPolicyText(errorCode: unknown): string | undefined {
-  return errorCode === "cyber_policy" ? PROVIDER_CYBER_POLICY_NOTICE : undefined;
+  return errorCode === PROVIDER_CYBER_POLICY_ERROR_CODE ? PROVIDER_CYBER_POLICY_NOTICE : undefined;
 }
 
 /** Public lifecycle projections must not replace a sender-facing title with its private diagnostic. */

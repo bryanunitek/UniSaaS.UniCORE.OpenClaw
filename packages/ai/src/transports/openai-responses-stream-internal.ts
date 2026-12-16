@@ -7,6 +7,8 @@ import {
 import type { ResponseOutputItem } from "openai/resources/responses/responses.js";
 import {
   extendResponsesMessageText,
+  isRefusalMessageItem,
+  isRefusalPart,
   renderResponsesMessageText,
   responsesTextSignature,
 } from "../providers/openai-responses-message-text.js";
@@ -23,6 +25,7 @@ import {
   type ResponsesToolCallState,
 } from "../providers/openai-responses-tool-call-tracker.js";
 import type { Api, AssistantMessage, Model, TextContent, ToolCall } from "../types.js";
+import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.js";
 import {
   createToolArgumentPreviewSchedule,
   parseStreamingJson,
@@ -31,7 +34,6 @@ import {
 import { notifyLlmRequestActivity } from "../utils/llm-request-activity.js";
 import { withFirstStreamEventTimeout } from "../utils/stream-first-event-timeout.js";
 import { parseJsonObjectPreservingUnsafeIntegers } from "./json-unsafe-integers.js";
-import { createCompactionTracker } from "./openai-responses-compaction-replay.js";
 import {
   OPENAI_RESPONSES_REASONING_REPLAY_BLOCK_META_KEY,
   isResponsesTerminalEventType,
@@ -93,9 +95,9 @@ export async function processResponsesStream<TApi extends Api>(
   const stream = outputs.trackStream(sink);
   let terminalResponse: CompletedResponse | null | undefined;
   let rejectedToolCall: { error: unknown } | undefined;
+  let refused = false;
   let lastTextBlock: TextBlockReference | null = null;
   const blocks = output.content;
-  const compactionTracker = createCompactionTracker(output, model, options);
   const createTextBlock = (item: ResponsesStreamOutputMessage, text: string): TextContent => ({
     type: "text",
     text,
@@ -308,6 +310,15 @@ export async function processResponsesStream<TApi extends Api>(
         outputs.observeEvent(event, outputSlots),
         RESPONSES_BOOKKEEPING_TIMEOUT_MS,
       );
+      refused ||=
+        event.type === "response.refusal.delta" ||
+        event.type === "response.refusal.done" ||
+        ((event.type === "response.content_part.added" ||
+          event.type === "response.content_part.done") &&
+          isRefusalPart(event.part)) ||
+        ((event.type === "response.output_item.added" ||
+          event.type === "response.output_item.done") &&
+          isRefusalMessageItem(event.item));
       if (
         event.type === "response.output_item.done" &&
         event.item.type === "function_call" &&
@@ -332,7 +343,6 @@ export async function processResponsesStream<TApi extends Api>(
       } else if (event.type === "response.output_item.added") {
         materializeDeferredTextSlots();
         const item = event.item;
-        compactionTracker.added(item, blocks.length);
         if (item.type !== "message") {
           // Snapshot collapse only applies to back-to-back message items; any
           // other item is a real boundary (see resolveResponsesMessageSnapshotCollapse).
@@ -505,7 +515,6 @@ export async function processResponsesStream<TApi extends Api>(
         const existingOutputSlot = outputSlots.resolveOutputItem(event, item);
         materializeDeferredTextSlots(existingOutputSlot);
         const outputSlot = existingOutputSlot ?? createOutputSlot(event, item);
-        compactionTracker.completed(item, blocks.length);
         if (item.type === "reasoning" && outputSlot?.type === "thinking") {
           const summaryText = item.summary?.map((s) => s.text).join("\n\n") || "";
           const contentText = item.content?.map((c) => c.text).join("\n\n") || "";
@@ -670,6 +679,13 @@ export async function processResponsesStream<TApi extends Api>(
           finalizeToolCall(item, readResponsesOutputIndex(event), streamingToolCall, validated);
         }
       } else if (event.type === "response.completed" || event.type === "response.incomplete") {
+        if (refused || (event.response.output ?? []).some(isRefusalMessageItem)) {
+          appendAssistantMessageDiagnostic(output, {
+            type: "provider_refusal",
+            timestamp: Date.now(),
+            details: { provider: model.provider, category: "refusal" },
+          });
+        }
         // Preserve reported accounting before rejecting unfinished tool calls.
         terminal.finalizeResponse(event.response, event.type, rejectedToolCall);
         if (event.type === "response.completed" || output.stopReason === "length") {

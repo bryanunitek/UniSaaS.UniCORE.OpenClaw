@@ -126,6 +126,29 @@ describe("renderAssistantRequestFailureCopy", () => {
     });
   });
 
+  it.each([true, false])(
+    "renders safe model memory guidance in live and saved replies (body-only=%s)",
+    (bodyOnly) => {
+      const detail = "model requires more system memory (10.2 GiB) than is available (5.1 GiB)";
+      const body = JSON.stringify({ error: detail, private: "PRIVATE_PROVIDER_CANARY" });
+      const assistant = makeAssistant({
+        provider: "ollama",
+        stopReason: "error",
+        errorMessage: bodyOnly ? "500 Internal Server Error" : `500 ${body}`,
+        errorBody: body,
+      });
+      const results = copies(assistant);
+      for (const copy of results) {
+        expect(copy).toMatch(/could not (?:be loaded|load)|couldn't load/i);
+        expect(copy).toContain("memory");
+        expect(copy).toContain("smaller model");
+        expect(copy).toMatch(/free(?:ing)? (?:up )?memory/);
+        expect(copy).not.toMatch(/PRIVATE_PROVIDER_CANARY|10\.2|5\.1|\{"error"/);
+      }
+      expect(results[0]).toBe(results[1]);
+    },
+  );
+
   it("renders loading facts consistently in live replies and saved history without provider prose", () => {
     const assistant = loading({
       model: "local/model",
@@ -210,6 +233,13 @@ describe("renderAssistantRequestFailureCopy", () => {
       errorType: "invalid_request_error",
       errorBody: "PRIVATE_NON_ERROR_BODY",
     });
+    expectBoth(
+      String.raw`LLM request rejected: gpt\-test does not support Ultrafast\. Choose a supported speed\.`,
+      {
+        errorMessage: "gpt-test does not support Ultrafast. Choose a supported speed.",
+        errorType: "invalid_request_error",
+      },
+    );
   });
 
   it("explains an Ollama embedding model rejection in live and saved replies", () => {

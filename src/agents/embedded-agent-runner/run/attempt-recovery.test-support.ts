@@ -96,6 +96,7 @@ export type TransportDropScenario = {
   usage?: AssistantMessage["usage"];
   terminate?: boolean;
   yieldDetected?: boolean;
+  preparedRuntimeSupersededRetries?: number;
 };
 
 export const disabledCompactionRuntime = {
@@ -269,6 +270,7 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario 
         refreshTransportForConnectionError: vi.fn(async () => {}),
         snapshot: () => ({
           thinkLevel: "off",
+          thinking: { kind: "resolved", level: "off" },
           agentHarness: { id: "openclaw" },
           outerContextTokenMeta: {},
           contextTokenBudget: scenario.compactionEnabled ? 200_000 : undefined,
@@ -295,6 +297,7 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario 
       runtimePlan: { auth: {} },
       sessionPromptState: {
         sessionFile: "/tmp/session.jsonl",
+        activePrompt: { internal: false },
         withSessionWriterContext: (run: () => Promise<unknown>) => run(),
         recordOutputLimitNotice: vi.fn(async () => {}),
         settleOwnedTranscriptProjection: vi.fn(async () => {}),
@@ -314,6 +317,7 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario 
       runtimeAuthRetry: false,
       codexAppServerRecoveryRetryAvailable: false,
       codexAppServerRecoveryRetries: 0,
+      preparedRuntimeSupersededRetries: scenario.preparedRuntimeSupersededRetries ?? 0,
       lastRetryFailoverReason: null,
       traceAttempts: [],
       sessionAgentId: "main",
@@ -383,9 +387,7 @@ export function handleAssistantFailureAfterRecovery(
     previousRetryFailoverReason,
     traceAttempts: [],
     suspensionSessionId: "session:transport-drop",
-    transcriptContinuationFallback:
-      fixture.recovery.action === "proceed"
-        ? fixture.recovery.transcriptContinuationFallback
-        : undefined,
+    settledToolContinuation:
+      fixture.recovery.action === "proceed" ? fixture.recovery.settledToolContinuation : undefined,
   });
 }

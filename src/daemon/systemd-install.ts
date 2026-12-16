@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import path from "node:path";
 import { resolveStateDir } from "../config/paths.js";
 import {
   isUnresolvedShellReference,
@@ -17,6 +18,7 @@ import {
   hasEnvironmentFileSource,
   hasInlineEnvironmentSource,
   isEnvironmentFileOnlySource,
+  isProcessLocalServiceEnv,
   normalizeServiceEnvKey,
   normalizeServiceEnvKeys,
   readEnvironmentValueSource,
@@ -48,8 +50,9 @@ import {
   isSystemdUserScopeUnavailable,
   readSystemctlDetail,
   reloadSystemdUserManager,
+  systemdInspectionError,
 } from "./systemd-exec.js";
-import { assertNoSystemGatewayOwnership } from "./systemd-scope.js";
+import { assertNoSystemGatewayOwnership, findSystemdGatewayScope } from "./systemd-scope.js";
 import {
   isNodeSystemdEnvironment,
   readSystemdServiceExecStart,
@@ -394,6 +397,9 @@ async function writeSystemdUnit(
         const { existing, literalShellReferenceKeys } = existingEnvironment;
         const operatorOnly = Object.fromEntries(
           Object.entries(existing).filter(([key, value]) => {
+            if (isProcessLocalServiceEnv(existing, key, "linux")) {
+              return false;
+            }
             const normalized = normalizeServiceEnvKey(key);
             if (normalized && managedKeysToDrop.has(normalized)) {
               return false;
@@ -626,10 +632,30 @@ export async function uninstallSystemdService({
   stdout,
 }: GatewayServiceManageArgs): Promise<void> {
   await assertSystemdAvailable(env);
-  const unitName = `${resolveSystemdServiceName(env)}.service`;
+  const installed = await findSystemdGatewayScope(env, "user");
+  const unitName = installed?.unitName ?? `${resolveSystemdServiceName(env)}.service`;
+  const fragment = await execSystemctlUser(
+    env,
+    ["show", "--property=FragmentPath", "--value", unitName],
+    5000,
+  );
+  if (
+    fragment.code !== 0 &&
+    !(fragment.termination === "exit" && isSystemdUnitMissingDetail(readSystemctlDetail(fragment)))
+  ) {
+    throw systemdInspectionError(
+      fragment,
+      "The systemd service file could not be inspected.",
+      "user",
+    );
+  }
+  const fragmentPath = fragment.code === 0 ? fragment.stdout.trim() : "";
+  const unitPath =
+    path.posix.basename(fragmentPath) === unitName
+      ? fragmentPath
+      : (installed?.unitPath ?? resolveSystemdUnitPath(env));
   await disableSystemdUserUnitForRemoval(env, unitName);
 
-  const unitPath = resolveSystemdUnitPath(env);
   let removed = false;
   try {
     await fs.unlink(unitPath);

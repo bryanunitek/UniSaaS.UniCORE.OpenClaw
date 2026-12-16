@@ -80,7 +80,12 @@ export function refreshSessionPlannerStatisticsInDatabase(database: OpenClawAgen
   const previousLimit = Number(row?.analysis_limit ?? 0);
   try {
     // SQLite 3.44 optimize reacts to growth; known deletions require direct analysis.
-    database.db.exec("PRAGMA analysis_limit = 1000; ANALYZE main;");
+    // Scope statistics refresh to the session tables mutated by maintenance so a
+    // BEGIN IMMEDIATE maintenance transaction does not ANALYZE multi-gigabyte
+    // transcript, trajectory, or FTS5 shadow tables across the entire database.
+    database.db.exec(
+      "PRAGMA analysis_limit = 1000; ANALYZE main.session_nodes; ANALYZE main.session_windows;",
+    );
   } finally {
     database.db.exec(`PRAGMA analysis_limit = ${previousLimit};`);
   }
@@ -375,7 +380,11 @@ export function prepareSessionEntryMaintenanceInDatabase(
       };
       delete entry.archivedBy;
       archiveWrites.push({ sessionKey: key, entry, previous: selectedRows.get(key)! });
-      archivedEntries.push({ sessionKey: key, sessionId: entry.sessionId });
+      archivedEntries.push({
+        sessionKey: key,
+        sessionId: entry.sessionId,
+        ...(entry.worktree && { hasWorktree: true }),
+      });
     }
     const written = writeArchivedSessionEntries(database, archiveWrites, postimages);
     archiveWrites.forEach((write, index) =>

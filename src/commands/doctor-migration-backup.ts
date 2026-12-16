@@ -169,6 +169,7 @@ export async function backupDoctorMigrationDatabases(params: {
   versionMigrationsOnly?: boolean;
   check?: "quick" | "full";
   repair?: { key: string; validate?: (database: DatabaseSync) => void };
+  sqliteAuthority?: DoctorSqliteMaintenanceAuthority;
 }): Promise<
   MigrationMessages & {
     versionMigrations?: NonNullable<OpenClawDatabaseSchemaPreflight["pendingMigrations"]>;
@@ -176,6 +177,26 @@ export async function backupDoctorMigrationDatabases(params: {
   }
 > {
   const sharedPath = resolveOpenClawStateSqlitePath(params.env);
+  const postgresPaths = new Map(
+    [
+      ...new Set([
+        ...params.pendingDatabasePaths,
+        ...params.databasePaths,
+        ...(isStatePostgres() ? [sharedPath] : []),
+      ]),
+    ].flatMap((pathname) => {
+      const input = pathname === sharedPath ? stateEngineInput() : agentEngineInput();
+      return input ? [[pathname, input] as const] : [];
+    }),
+  );
+  if (postgresPaths.size === 0 && params.sqliteAuthority) {
+    return backupDoctorSqliteDatabases({
+      env: params.env,
+      pendingDatabasePaths: params.pendingDatabasePaths,
+      databasePaths: params.databasePaths,
+      authority: params.sqliteAuthority,
+    });
+  }
   const pending = new Set(params.pendingDatabasePaths);
   if (await needsSharedStateMigrationBackup(sharedPath)) {
     pending.add(sharedPath);
@@ -212,10 +233,16 @@ export async function backupDoctorMigrationDatabases(params: {
       params.agentDatabaseTargets?.some((target) => target.path === pathname)
     ) {
       // This custody checks current bytes once, before its version and additive phases.
-      invalidateOpenClawAgentDatabaseIntegrityBeforeMutation(pathname);
+      // The version step checks what it changes; a live full verification covers the rest.
+      invalidateOpenClawAgentDatabaseIntegrityBeforeMutation(pathname, {
+        keepFullVerification: true,
+      });
     }
     const integrity = migration
-      ? resolveSchemaMigrationIntegrityCheck(migration, params.check)
+      ? resolveSchemaMigrationIntegrityCheck(
+          { ...migration, versionMigrationOnly: params.versionMigrationsOnly },
+          params.check,
+        )
       : params.versionMigrationsOnly && !pending.has(pathname)
         ? { check: params.check ?? "quick" }
         : undefined;
@@ -230,14 +257,6 @@ export async function backupDoctorMigrationDatabases(params: {
       integrityChecks.set(realpathSync.native(pathname), integrity);
     }
   }
-  const postgresPaths = new Map(
-    [
-      ...new Set([...pending, ...params.databasePaths, ...(isStatePostgres() ? [sharedPath] : [])]),
-    ].flatMap((pathname) => {
-      const input = pathname === sharedPath ? stateEngineInput() : agentEngineInput();
-      return input ? [[pathname, input] as const] : [];
-    }),
-  );
   if (postgresPaths.size > 0) {
     const { backupDoctorPostgresMigration } = await import("./doctor-postgres-migration.js");
     const changes: string[] = [];

@@ -85,6 +85,9 @@ export const harness = {
   dispatchSequence: [] as TestDispatchSequenceEntry[],
   capturedReplyOptions: undefined as GetReplyOptions | undefined,
   nativeStreaming: true,
+  createDraftStream: createDraftStreamStub,
+  /** What core recorded as the run's terminal outcome on the dispatch result. */
+  agentRunOutcome: undefined as "completed" | "failed" | "aborted" | undefined,
 };
 
 const normalDeliveryResult = {
@@ -158,11 +161,6 @@ vi.mock("openclaw/plugin-sdk/plugin-runtime", async (importOriginal) => ({
   getGlobalHookRunner: () => undefined,
 }));
 
-// mock-isolation: No pinned DM owner; routing stays out of these stream scenarios.
-vi.mock("openclaw/plugin-sdk/security-runtime", () => ({
-  resolvePinnedMainDmOwnerFromAllowlist: () => undefined,
-}));
-
 vi.mock("../../actions.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../actions.js")>()),
   reactSlackMessage: vi.fn(async () => {}),
@@ -171,7 +169,7 @@ vi.mock("../../actions.js", async (importOriginal) => ({
 
 // mock-isolation: Keep draft transport effects inside the per-test stream fixtures.
 vi.mock("../../draft-stream.js", () => ({
-  createSlackDraftStream: () => createDraftStreamStub(),
+  createSlackDraftStream: () => harness.createDraftStream(),
 }));
 
 // mock-isolation: Fixed limits keep oversized-final scenarios independent of runtime config.
@@ -265,7 +263,7 @@ vi.mock("openclaw/plugin-sdk/channel-inbound", async (importOriginal) => {
   type DispatchParams = Parameters<typeof actual.dispatchChannelInboundTurn>[0];
   return {
     ...actual,
-    readAgentRunTerminalOutcome: () => undefined,
+    readAgentRunTerminalOutcome: () => harness.agentRunOutcome,
     dispatchChannelInboundTurn: async (params: DispatchParams) => {
       const reply = params.replyOptions as GetReplyOptions | undefined;
       harness.capturedReplyOptions = reply;
@@ -692,6 +690,8 @@ beforeEach(() => {
   harness.dispatchSequence = [];
   harness.capturedReplyOptions = undefined;
   harness.nativeStreaming = true;
+  harness.createDraftStream = createDraftStreamStub;
+  harness.agentRunOutcome = undefined;
   appendSlackStreamMock.mockReset().mockResolvedValue(undefined);
   startSlackStreamMock.mockReset().mockResolvedValue(createNativeStreamSession());
   stopSlackStreamMock.mockReset().mockResolvedValue({});

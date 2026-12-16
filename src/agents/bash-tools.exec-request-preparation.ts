@@ -14,7 +14,7 @@ import {
   installationTargetEnv,
   LOCAL_INSTALLATION_TARGET_UNSUPPORTED,
 } from "../infra/installation-target-context.js";
-import { omitGatewayAgentCliPath } from "../infra/openclaw-cli-shim.js";
+import { omitGatewayAgentCliPath, omitGatewayIdentityEnv } from "../infra/openclaw-cli-shim.js";
 import { OPENCLAW_CLI_ENV_VAR, buildExecRoutingEnv } from "../infra/openclaw-exec-env.js";
 import { mergeProcessEnv, resolveEnvironmentValue } from "../infra/process-env.js";
 import {
@@ -49,7 +49,6 @@ export type ExecToolArgs = Record<string, unknown> & {
   env?: Record<string, string>;
   yieldMs?: number;
   background?: boolean;
-  durable?: boolean;
   awaitResults?: boolean;
   timeoutSeconds?: number;
   pty?: boolean;
@@ -77,21 +76,6 @@ const resolvedExecWorkdirPreparedStates = new WeakMap<
 >();
 const XML_ARG_VALUE_EXEC_PARAM_KEYS = ["command", "workdir", "host", "ask", "node"] as const;
 
-export function assertDurableExecAvailable(
-  args: ExecToolArgs,
-  host: ExecHost,
-  allowBackground: boolean,
-): void {
-  if (!args.durable) {
-    return;
-  }
-  if (host !== "gateway" || !allowBackground) {
-    throw new Error(
-      "Durable exec requires Gateway-host background execution on Linux with systemd 250 or newer and a reachable user manager, or on macOS in a logged-in GUI session, and the process tool enabled. Sandbox, node, and worker execution are unsupported.",
-    );
-  }
-}
-
 export function assertSupportedExecParams(args: unknown): void {
   if (!isRecord(args)) {
     return;
@@ -106,23 +90,6 @@ export function assertSupportedExecParams(args: unknown): void {
   }
   if (args.awaitResults === true && args.background === true) {
     throw new ToolInputError("exec with awaitResults=true cannot be detached with background=true");
-  }
-  if (args.durable !== undefined && typeof args.durable !== "boolean") {
-    throw new ToolInputError("exec durable must be a boolean");
-  }
-  if (args.durable === true) {
-    if (
-      args.background !== true &&
-      !(typeof args.yieldMs === "number" && Number.isFinite(args.yieldMs))
-    ) {
-      throw new ToolInputError("Durable exec requires background=true or yieldMs");
-    }
-    if (args.awaitResults === true) {
-      throw new ToolInputError("Durable exec cannot use awaitResults");
-    }
-    if (args.pty === true) {
-      throw new ToolInputError("Durable exec does not support interactive input or PTY");
-    }
   }
   if (Object.hasOwn(args, "timeout")) {
     throw new ToolInputError(
@@ -171,9 +138,7 @@ export function resolveExecNotificationDefaults(defaults?: ExecToolDefaults) {
     defaults?.notifySessionKey ?? defaults?.runSessionKey ?? defaults?.sessionKey,
   );
   const notifyAgentSession = parseAgentSessionKey(notifySessionKey);
-  // Resolve before dispatch and retain the fact after the child registry retires.
-  // One tool instance belongs to one run; worker reads avoid blocking the Gateway.
-  let subagentSession: Promise<boolean> | undefined;
+  let subagentSession: Promise<boolean | undefined> | undefined;
   const resolveSubagentSession = () =>
     (subagentSession ??= (async () => {
       if (
@@ -202,7 +167,7 @@ export function resolveExecNotificationDefaults(defaults?: ExecToolDefaults) {
     })().catch(() => {
       // Identity enrichment must not prevent exec; retry the worker on the next call.
       subagentSession = undefined;
-      return isSubagentEnvelopeSession(notifySessionKey);
+      return undefined;
     }));
   const notifyDeliveryContext = normalizeDeliveryContext({
     channel: defaults?.messageProvider,
@@ -443,13 +408,14 @@ export function resolvePreparedExecEnvironment(params: {
 }): {
   env: Record<string, string>;
   requestedEnv?: Record<string, string>;
+  hostAddedEnvKeys?: string[];
   legacyScratchRequestedEnv?: Record<string, string>;
   executionContext?: SystemRunExecutionContext;
 } {
   if (params.localProcessEnv && params.host !== "gateway") {
     throw new Error(LOCAL_INSTALLATION_TARGET_UNSUPPORTED);
   }
-  const inheritedBaseEnv = coerceEnv(process.env);
+  const inheritedBaseEnv = omitGatewayIdentityEnv(coerceEnv(process.env));
   const executionContext: SystemRunExecutionContext = {
     senderId: normalizeOptionalString(params.channelContext?.sender?.id),
     chatId: normalizeOptionalString(params.channelContext?.chat?.id),
@@ -628,6 +594,13 @@ export function resolvePreparedExecEnvironment(params: {
 
   return {
     env: executionEnv,
+    // Keep keys also requested by a caller, plugin, or store in the reviewer's override list.
+    hostAddedEnvKeys:
+      params.host === "gateway"
+        ? Object.keys({ ...routingEnv, ...preparedEnv }).filter(
+            (key) => !requestedEnv || !Object.hasOwn(requestedEnv, key),
+          )
+        : undefined,
     ...(params.host === "gateway" && params.scratchEnv
       ? {
           legacyScratchRequestedEnv: {

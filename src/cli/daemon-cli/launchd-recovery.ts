@@ -13,12 +13,39 @@ import type {
   GatewayServiceEnv,
 } from "../../daemon/service-types.js";
 
+export async function repairAppGatewayInstall(json?: boolean): Promise<boolean> {
+  const { createDaemonInstallActionContext, resolveDaemonInstallBlockMessage } =
+    await import("./shared.js");
+  if (process.env.OPENCLAW_WRAPPER?.trim() || resolveDaemonInstallBlockMessage("gateway")) {
+    return false;
+  }
+  const { resolveGatewayService, restoreAppGatewayLauncher } =
+    await import("../../daemon/service.js");
+  const { stdout, emit, fail } = createDaemonInstallActionContext(json);
+  try {
+    if (!(await restoreAppGatewayLauncher(process.env, { stdout }))) {
+      return false;
+    }
+  } catch (error) {
+    fail(`Gateway launcher repair failed: ${String(error)}`);
+    return true;
+  }
+  const { buildDaemonServiceSnapshot } = await import("./response.js");
+  emit({
+    ok: true,
+    result: "installed",
+    service: buildDaemonServiceSnapshot(resolveGatewayService(), true),
+  });
+  return true;
+}
+
 const LAUNCH_AGENT_RECOVERY_MESSAGE =
   "Gateway LaunchAgent was installed but not loaded; re-bootstrapped launchd service.";
 
 /** Re-bootstrap an installed but unloaded LaunchAgent after a daemon start/restart command. */
 export async function recoverInstalledLaunchAgent<TResult extends "started" | "restarted">(params: {
   result: TResult;
+  repairMissingNode?: boolean;
   deadline?: GatewayServiceControlArgs["deadline"];
   env?: Record<string, string | undefined>;
 }): Promise<{
@@ -39,9 +66,11 @@ export async function recoverInstalledLaunchAgent<TResult extends "started" | "r
     return null;
   }
   const repaired = await withGatewayServiceOperationLock(env, async () => {
-    const result = await repairLaunchAgentBootstrap({ env, deadline: params.deadline }).catch(
-      () => ({ ok: false as const, status: "bootstrap-failed" as const }),
-    );
+    const result = await repairLaunchAgentBootstrap({
+      env,
+      deadline: params.deadline,
+      repairMissingNode: params.repairMissingNode ?? true,
+    }).catch(() => ({ ok: false as const, status: "bootstrap-failed" as const }));
     if (result.ok) {
       const { clearLaunchAgentOperatorDisable } =
         await import("../../daemon/launchd-operator-disable.js");

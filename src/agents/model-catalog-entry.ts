@@ -5,6 +5,7 @@ import {
   type ModelDefinitionConfig,
   type ModelProviderConfig,
 } from "../config/types.models.js";
+import { mergeProfileDefaultOrigin } from "../plugins/provider-manifest-defaults.js";
 import type { ModelCatalogEntry, ModelCatalogSnapshot } from "./model-catalog.types.js";
 import {
   isVllmQwenThinkingCompat,
@@ -28,8 +29,10 @@ export function copyContextWindowOption(option: ModelCatalogContextWindowOption)
 export function modelCatalogRowToEntry(
   row: Omit<ModelCatalogEntry, "api"> & {
     api?: string;
+    catalogInput?: ModelCatalogEntry["input"];
   },
 ): ModelCatalogEntry {
+  const input = row.catalogInput ?? row.input;
   const contextWindow = row.contextWindow ?? row.contextTokens;
   const servingWindow = effectiveModelServingContextWindow(row);
   const contextTokens = servingWindow ?? row.contextTokens;
@@ -53,7 +56,7 @@ export function modelCatalogRowToEntry(
     ...(row.family ? { family: row.family } : {}),
     reasoning: row.reasoning,
     ...(row.thinkingLevelMap ? { thinkingLevelMap: { ...row.thinkingLevelMap } } : {}),
-    ...(row.input ? { input: [...row.input] } : {}),
+    ...(input ? { input: [...input] } : {}),
     ...(row.params ? { params: { ...row.params } } : {}),
     ...(row.compat ? { compat: row.compat } : {}),
     ...(row.mediaInput ? { mediaInput: row.mediaInput } : {}),
@@ -80,7 +83,7 @@ function mergeHarnessCompat(
   if (!observed && !provider) {
     return undefined;
   }
-  const compat = { ...provider, ...observed };
+  const compat = mergeProfileDefaultOrigin({ ...provider, ...observed }, provider, observed);
   if (observed?.supportedReasoningEfforts?.length === 0) {
     return { ...compat, supportsReasoningEffort: false, supportedReasoningEfforts: [] };
   }

@@ -22,6 +22,7 @@ import {
   isContainerEnvironment,
   isLoopbackHost,
   resolveGatewayBindHost,
+  resolveGatewayRequiredListenHosts,
 } from "../../gateway/net.js";
 import { installGatewayDatabaseEngine } from "../../gateway/server-database-engine.js";
 import { isChannelStartupSuppressedByEnvironment } from "../../gateway/server-sidecar-startup-mode.js";
@@ -389,20 +390,26 @@ async function runGatewayCommandOnce(opts: GatewayRunOpts, hooks: GatewayRunRunt
       startupTrace,
     });
   if (
-    !enforceGatewayRunFutureConfigGuard({
+    !(await enforceGatewayRunFutureConfigGuard({
       opts,
       runtime: defaultRuntime,
       snapshot,
-    })
+    }))
   ) {
     return;
   }
   const { applyFinalGatewayRunConfigEnv } = await import("./pre-bootstrap.js");
+  let pruneRecoveryImages:
+    | import("../../state/state-upgrade-restore.js").StateUpgradeRecoveryCleanup
+    | undefined;
   if (
     !(await applyFinalGatewayRunConfigEnv({
       lowerPrecedenceEnv,
       runtime: defaultRuntime,
       snapshot,
+      acceptRecoveryCleanup: (cleanup) => {
+        pruneRecoveryImages = cleanup;
+      },
     }))
   ) {
     return;
@@ -416,7 +423,7 @@ async function runGatewayCommandOnce(opts: GatewayRunOpts, hooks: GatewayRunRunt
   };
   let finalConfigAllowed: boolean;
   try {
-    finalConfigAllowed = enforceGatewayRunFutureConfigGuard({
+    finalConfigAllowed = await enforceGatewayRunFutureConfigGuard({
       opts,
       runtime: defaultRuntime,
       snapshot,
@@ -508,7 +515,16 @@ async function runGatewayCommandOnce(opts: GatewayRunOpts, hooks: GatewayRunRunt
     }
     try {
       const { forceFreePortAndWait, waitForPortBindable } = await import("../ports.js");
+      const bindProbeHost =
+        bindExplicitRaw === "loopback"
+          ? "127.0.0.1"
+          : bindExplicitRaw === "lan"
+            ? "0.0.0.0"
+            : bindExplicitRaw === "custom"
+              ? toOptionString(cfg.gateway?.customBindHost)
+              : undefined;
       const { killed, waitedMs, escalatedToSigkill } = await forceFreePortAndWait(port, {
+        requiredHosts: bindProbeHost ? resolveGatewayRequiredListenHosts(bindProbeHost) : undefined,
         timeoutMs: 2000,
         intervalMs: 100,
         sigtermTimeoutMs: 700,
@@ -537,14 +553,6 @@ async function runGatewayCommandOnce(opts: GatewayRunOpts, hooks: GatewayRunRunt
         }
       }
       // After killing, verify the port is actually bindable (handles TIME_WAIT).
-      const bindProbeHost =
-        bindExplicitRaw === "loopback"
-          ? "127.0.0.1"
-          : bindExplicitRaw === "lan"
-            ? "0.0.0.0"
-            : bindExplicitRaw === "custom"
-              ? toOptionString(cfg.gateway?.customBindHost)
-              : undefined;
       const bindWaitMs = await waitForPortBindable(port, {
         timeoutMs: 3000,
         intervalMs: 150,
@@ -793,6 +801,7 @@ async function runGatewayCommandOnce(opts: GatewayRunOpts, hooks: GatewayRunRunt
             ...startupOptions,
             ...(requestHotReloadRecovery ? { hotReloadRecovery: requestHotReloadRecovery } : {}),
             startupConfigSnapshotRead: startupConfigSnapshotReadForThisStart,
+            pruneRecoveryImages,
             ...(envSidecarStartupMode !== "start" ? { sidecarStartup: envSidecarStartupMode } : {}),
             ...(channelAutostartSuppression ? { channelAutostartSuppression } : {}),
             ...(channelAutostartSuppression ? { tryRecoverChannelAutostartSuppression } : {}),

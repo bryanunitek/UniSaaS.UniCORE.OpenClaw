@@ -4,7 +4,9 @@ import { expectDefined } from "@openclaw/normalization-core";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createDeferred } from "../../../test/helpers/promise.js";
+import { createTestOperatorAuthority } from "../../agents/admitted-run-context.test-support.js";
 import { resolvePreparedSandboxRuntimeStatus } from "../../agents/sandbox/runtime-status.js";
+import { recordInboundSession } from "../../channels/session.js";
 import {
   clearRuntimeConfigSnapshot,
   setRuntimeConfigSnapshot,
@@ -478,6 +480,34 @@ describe("initSessionState guarded initialization", () => {
   });
 });
 
+describe("initSessionState runtime policy key", () => {
+  it.each([
+    {
+      name: "a channel DM in the shared main session",
+      ctx: { OriginatingChannel: "whatsapp", ChatType: "direct", SenderId: "+15550002" },
+      expected: "agent:main:whatsapp:default:direct:+15550002",
+    },
+    {
+      name: "a local main-session turn",
+      ctx: { Provider: "webchat", ChatType: "direct", SenderId: "operator" },
+      expected: "agent:main:main",
+    },
+  ] as const)("fixes the policy key once for $name", async ({ ctx, expected }) => {
+    const root = await makeCaseDir("openclaw-runtime-policy-key-");
+    const cfg = {
+      agents: { defaults: { sandbox: { mode: "non-main" } } },
+      session: { store: path.join(root, "sessions.json") },
+    } as OpenClawConfig;
+    const result = await initSessionState({
+      ctx: { Body: "hello", SessionKey: "agent:main:main", ...ctx },
+      cfg,
+    });
+
+    expect(result.sessionKey).toBe("agent:main:main");
+    expect(result.runtimePolicySessionKey).toBe(expected);
+  });
+});
+
 describe("initSessionState thread forking", () => {
   it("forks a new SQLite session from the parent session with native consent preseeded", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -867,6 +897,7 @@ describe("initSessionState RawBody", () => {
       const staleStartedAt = Date.now() - 48 * 60 * 60 * 1000;
 
       const preserved = {
+        previousSessionId: "earlier-transcript",
         thinkingLevel: "medium",
         verboseLevel: "on",
         traceLevel: "high",
@@ -1084,6 +1115,35 @@ describe("initSessionState RawBody", () => {
       errorMessage: "placement identity changed",
     });
     expect(placement.workspace).toEqual({ kind: "local", path: worktree.repoRoot });
+  });
+
+  it("creates a sandbox-required channel session without adopting an unsandboxed row", async () => {
+    const root = await makeCaseDir("openclaw-required-channel-session-");
+    const storePath = path.join(root, "sessions.json");
+    const sessionKey = "agent:main:discord:channel:required-fresh";
+    const existingKey = "agent:main:discord:channel:existing-open";
+    const operatorAuthority = createTestOperatorAuthority({
+      profileId: "required-channel-person",
+      scopes: ["operator.write"],
+      rolePolicy: { sessionAccessCap: "none", sandboxRequired: true, agents: ["main"] },
+    });
+    await withEnvAsync({ OPENCLAW_STATE_DIR: path.join(root, "state") }, async () => {
+      const cfg: OpenClawConfig = { session: { store: storePath } };
+      const ctx = { RawBody: "hello", ChatType: "direct", SessionKey: sessionKey };
+      const created = await initSessionState({ ctx, cfg, operatorAuthority });
+      expect(created.sessionEntry.sandbox).toBe("required");
+      expect(loadSessionEntry({ storePath, sessionKey, readConsistency: "latest" })?.sandbox).toBe(
+        "required",
+      );
+      await initSessionState({ ctx: { ...ctx, SessionKey: existingKey }, cfg });
+      await expect(
+        initSessionState({ ctx: { ...ctx, SessionKey: existingKey }, cfg, operatorAuthority }),
+      ).rejects.toThrow("requires a sandboxed session");
+      expect(
+        loadSessionEntry({ storePath, sessionKey: existingKey, readConsistency: "latest" })
+          ?.sandbox,
+      ).toBeUndefined();
+    });
   });
 
   it.each(["required"] as const)(
@@ -2598,6 +2658,91 @@ describe("initSessionState stale threadId fallback", () => {
       to: "+15551234567",
       accountId: "imessage-default",
     });
+  });
+});
+
+describe("initSessionState main DM owner pin", () => {
+  it("keeps the owner's main route when a non-owner DM shares the pinned main session", async () => {
+    const storePath = await makeStorePath("main-dm-owner-pin-");
+    const cfg = { session: { store: storePath } } as OpenClawConfig;
+    const sessionKey = "agent:main:main";
+    const ownerRoute = { channel: "slack", to: "user:U1", accountId: "default" };
+    await writeSessionStoreFast(storePath, {
+      [sessionKey]: {
+        sessionId: "sess-main-dm-owner-pin",
+        updatedAt: Date.now(),
+        deliveryContext: ownerRoute,
+      },
+    });
+    const ctx = {
+      Body: "hello from a paired user",
+      SessionKey: sessionKey,
+      ChatType: "direct",
+      Provider: "slack",
+      Surface: "slack",
+      OriginatingChannel: "slack",
+      OriginatingTo: "user:U2",
+      From: "slack:U2",
+      To: "user:U2",
+      AccountId: "default",
+    };
+
+    await recordInboundSession({
+      storePath,
+      sessionKey,
+      ctx,
+      updateLastRoute: {
+        sessionKey,
+        channel: "slack",
+        to: "user:U2",
+        accountId: "default",
+        mainDmOwnerPin: { ownerRecipient: "u1", senderRecipient: "u2" },
+      },
+      onRecordError: (err) => {
+        throw err;
+      },
+    });
+    expect(readSessionStoreFast(storePath)[sessionKey]?.deliveryContext).toEqual(ownerRoute);
+
+    const result = await initSessionState({ ctx, cfg, pinnedMainDmRouteSessionKey: sessionKey });
+    for (const entry of [result.sessionEntry, readSessionStoreFast(storePath)[sessionKey]]) {
+      expect(entry?.deliveryContext).toEqual(ownerRoute);
+    }
+  });
+
+  it("keeps the owner's main route when a non-owner DM rolls the main session over", async () => {
+    const storePath = await makeStorePath("main-dm-owner-pin-rollover-");
+    const sessionKey = "agent:main:main";
+    const ownerRoute = { channel: "slack", to: "user:U1", accountId: "default" };
+    const staleAt = Date.now() - 2 * 60 * 60 * 1000;
+    await writeSessionStoreFast(storePath, {
+      [sessionKey]: {
+        sessionId: "sess-main-dm-owner-pin-old",
+        updatedAt: staleAt,
+        sessionStartedAt: staleAt,
+        lastInteractionAt: staleAt,
+        deliveryContext: ownerRoute,
+      },
+    });
+
+    const result = await initSessionState({
+      cfg: { session: { store: storePath, reset: { mode: "idle", idleMinutes: 1 } } },
+      ctx: {
+        Body: "hello from a paired user",
+        SessionKey: sessionKey,
+        ChatType: "direct",
+        Provider: "slack",
+        OriginatingChannel: "slack",
+        OriginatingTo: "user:U2",
+        To: "user:U2",
+        AccountId: "default",
+      },
+      pinnedMainDmRouteSessionKey: sessionKey,
+    });
+    expect(result.isNewSession).toBe(true);
+    for (const entry of [result.sessionEntry, readSessionStoreFast(storePath)[sessionKey]]) {
+      expect(entry?.deliveryContext).toEqual(ownerRoute);
+    }
   });
 });
 

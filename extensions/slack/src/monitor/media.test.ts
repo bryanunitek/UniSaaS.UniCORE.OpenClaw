@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { expectDefined } from "@openclaw/normalization-core";
 import type { WebClient } from "@slack/web-api";
-import type { FetchLike, SavedMedia } from "openclaw/plugin-sdk/media-runtime";
+import {
+  MediaFetchError,
+  type FetchLike,
+  type SavedMedia,
+} from "openclaw/plugin-sdk/media-runtime";
 import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
 import {
   fetchWithSsrFGuard,
@@ -578,6 +582,26 @@ describe("Slack message file intake", () => {
     });
   }
 
+  it("names the limit when a forwarded image body exceeds the media cap", async () => {
+    mockFetch.mockResolvedValueOnce(mediaResponse("x".repeat(1025), "image/png"));
+    saveRemoteMediaMock.mockImplementationOnce(async (params) => {
+      const fetched = await readRemoteMediaBufferMock(params);
+      if (fetched.buffer.byteLength > params.maxBytes!) {
+        throw new MediaFetchError("max_bytes", "payload exceeds maxBytes");
+      }
+      return saveFetchedMedia(fetched, params);
+    });
+
+    const result = await resolveMessageFiles({
+      attachments: [{ is_share: true, image_url: "https://files.slack.com/forwarded.png" }],
+    });
+
+    expect(result?.effectiveDirectMedia).toBeNull();
+    expect(result?.rawBody).toContain(
+      "Forwarded image unavailable (larger than the 1KB limit; send a smaller file or share it another way, or an operator can raise channels.slack.mediaMaxMb)",
+    );
+  });
+
   it.each([true, false])("deduplicates files with a direct copy: %s", async (withDirect) => {
     const copies = [[file("FSHARED")], [file("FSHARED")]];
     const result = await resolveMessageFiles({
@@ -852,6 +876,7 @@ describe("resolveSlackThreadStarter", () => {
       },
       expected: {
         text: "Alert\nDisk full\nLow space",
+        attachments: [{ pretext: "Alert", title: "Disk full", fallback: "Low space" }],
         userId: undefined,
         botId: "BMONITOR",
         files: undefined,

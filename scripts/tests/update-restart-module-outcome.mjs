@@ -176,7 +176,7 @@ async function fixture({
       update(reportingRow);
       return reportingRow;
     },
-    recordUpdateRunPhase: (_id, phase) => phases.push(phase),
+    recordUpdateRunPhaseAsync: async (_id, phase) => phases.push(phase),
     recordUpdateRunVerification: (_id, record) => records.push(record),
     recordUpdateRunDiagnostics: (_id, readResult) => {
       const observed = readResult();
@@ -304,7 +304,9 @@ async function fixture({
     "../../logging/diagnostic-support-key-check",
     "../../logging/redact",
     "../../logging/redact-linear-matchers",
+    "../../logging/redact-pairing",
     "../../logging/redact-pem",
+    "../../pairing/join-code",
     "../../security/config-regex",
     "../../security/safe-regex",
     "../../infra/map-size",
@@ -340,8 +342,8 @@ async function fixture({
     "../../infra/update-run-limits",
     // Post-update state reads and Doctor facts use their production owners,
     // including schema validation and the failure-fact redaction closure.
-    "../../../packages/terminal-core/src/ansi",
     "../../../packages/terminal-core/src/ansi-sequences",
+    "../../../packages/terminal-core/src/ansi-strip",
     "../../logging/redact-performance",
     "../../logging/redact-prefilter",
     "../../logging/redact-bounded",

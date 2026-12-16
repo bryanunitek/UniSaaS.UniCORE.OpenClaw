@@ -201,6 +201,7 @@ it.each([
   ["extensions/agentsapi/agentsapi-harness.live.test.ts", "OPENCLAW_LIVE_AGENTSAPI"],
   ["extensions/comfy/comfy.live.test.ts", "COMFY_LIVE_TEST"],
   ["test/e2e/crabbox-sandbox.live.test.ts", "OPENCLAW_E2E_CRABBOX"],
+  ["src/gateway/node-plugin-tool-inventory.live.test.ts", "OPENCLAW_LIVE_NODE_INVENTORY"],
   ["src/gateway/gateway-codex-subagent-shell.live.test.ts", "OPENCLAW_LIVE_CODEX_SUBAGENT_SHELL"],
   [
     "src/gateway/gateway-personal-native-child-abort.live.test.ts",
@@ -233,6 +234,52 @@ it.each([
     undefined,
     expectedFiles,
     { [optInEnv]: "1" },
+  );
+});
+
+it.each([
+  {
+    file: "test/decision-index-providers.live.test.ts",
+    settings: ["CELERIS_API_KEY", "FASTINO_API_KEY", "NACE_API_KEY", "PERPLEXITY_API_KEY"],
+  },
+  {
+    file: "test/knowledge-conversation-scribe.live.test.ts",
+    settings: ["OPENCLAW_LIVE_KNOWLEDGE_SCRIBE_MODEL"],
+  },
+  {
+    file: "test/knowledge-memory-restart.live.test.ts",
+    settings: ["OPENCLAW_LIVE_KNOWLEDGE_RESTART_MODEL"],
+  },
+])("requires live evidence for configured cases in $file", ({ file, settings }) => {
+  const selected = [REASONING_FILE, file];
+  const rejected = `selected live test files had no passing assertions: ${file}`;
+  const payload = (statuses: string[]) =>
+    report(1, 1 + statuses.length, reportFile(REASONING_FILE, "passed"), {
+      name: path.join(process.cwd(), file),
+      assertionResults: statuses.map((status) => ({ status })),
+    });
+  const skips = settings.map(() => "skipped");
+  expectReport(payload(skips), undefined, selected, {});
+  expectReport(
+    payload(skips),
+    undefined,
+    selected,
+    Object.fromEntries(settings.map((name) => [name, ""])),
+  );
+  for (const name of settings) {
+    for (const value of ["fixture-value", "false"]) {
+      expectReport(payload(skips), rejected, selected, { [name]: value });
+    }
+  }
+  expectReport(payload(skips.slice(1)), rejected, selected, {});
+  for (const status of ["failed", "todo", "pending"]) {
+    expectReport(payload([status, ...skips.slice(1)]), rejected, selected, {});
+  }
+  expectReport(
+    report(1, 1, reportFile(REASONING_FILE, "passed")),
+    `missing selected live test file evidence: ${file}`,
+    selected,
+    {},
   );
 });
 

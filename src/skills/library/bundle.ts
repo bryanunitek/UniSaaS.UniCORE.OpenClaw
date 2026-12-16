@@ -11,13 +11,13 @@ import {
   SKILL_LIBRARY_MAX_FILES,
   type SkillLibraryFile,
 } from "../../../packages/gateway-protocol/src/schema/skill-library.js";
-import { resolveStateDir } from "../../config/paths.js";
 import { sha256Hex } from "../../infra/crypto-digest.js";
 import { hasErrnoCode, isErrno } from "../../infra/errno.js";
 import { ensureAbsoluteDirectory, root, walkDirectory } from "../../infra/fs-safe.js";
 import { retainMutationAuthority } from "../../infra/mutation-authority.js";
 import { parseSkillFrontmatter } from "../loading/frontmatter.js";
 import { SkillLibraryError } from "../skill-library-error.js";
+import { skillLibraryRevisionDir } from "./paths.js";
 
 export const SKILL_LIBRARY_MAX_PATH_COMPONENTS = 16;
 export const SKILL_LIBRARY_MAX_TREE_ENTRIES = SKILL_LIBRARY_MAX_FILES * 2;
@@ -254,17 +254,6 @@ export function prepareSkillLibraryBundle(files: readonly SkillLibraryFile[]) {
   };
 }
 
-export function skillLibraryRevisionDir(
-  skillId: string,
-  revision: string,
-  env?: NodeJS.ProcessEnv,
-): string {
-  if (!/^[a-f0-9-]{36}$/u.test(skillId) || !/^[a-f0-9]{64}$/u.test(revision)) {
-    throw new SkillLibraryError("INVALID_BUNDLE", "Invalid skill revision reference.");
-  }
-  return path.join(resolveStateDir(env), "skill-library", skillId, "revisions", revision);
-}
-
 async function syncDirectory(directory: string): Promise<void> {
   try {
     const handle = await fs.open(directory, "r");
@@ -396,6 +385,8 @@ export async function readSkillBundleTree(
   includePath?: (filePath: string) => boolean,
   options?: {
     symlinks?: "reject" | "follow-within-root";
+    /** Decide from the canonical root opened for this read. */
+    allowHardlinks?: (rootRealPath: string) => boolean;
     assertFileAccess?: (requestedPath: string, canonicalPath: string) => void;
   },
 ): Promise<SkillLibraryFile[]> {
@@ -422,6 +413,7 @@ export async function readSkillBundleTree(
   const safeRoot = await root(directory).catch((error: unknown) => {
     throw new SkillTreeDirectoryError(directory, directory, error);
   });
+  const hardlinks = options?.allowHardlinks?.(safeRoot.rootReal) ? "allow" : "reject";
   const includedFiles = new Set(
     walked.entries.filter((entry) => entry.kind === "file").map((entry) => entry.relativePath),
   );
@@ -442,7 +434,7 @@ export async function readSkillBundleTree(
     validateSkillBundlePath(portablePath);
     const read = await safeRoot
       .read(entry.relativePath, {
-        hardlinks: "reject",
+        hardlinks,
         symlinks,
         maxBytes: SKILL_LIBRARY_MAX_FILE_BYTES,
       })

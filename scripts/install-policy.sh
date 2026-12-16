@@ -340,6 +340,9 @@ resolve_git_openclaw_ref() {
             resolved_version="$(installer_npm_view "openclaw" "dist-tags.${requested:-latest}" 2>/dev/null || true)"
             if is_published_npm_version "$resolved_version"; then
                 echo "v${resolved_version}"
+            elif [[ -n "${1:-}" ]]; then
+                installer_error "Could not find the requested OpenClaw release. Check your connection or specify a Git commit with --version." >&2
+                return 1
             elif [[ -z "$requested" || "$requested" == "latest" ]]; then
                 echo "main"
             else
@@ -401,6 +404,17 @@ probe_git_remote_ref() {
     done
 }
 
+select_git_install_revision() {
+    local repo_dir="$1" ref="$2" revision="$3"
+    if [[ -n "${4:-}" ]]; then
+        revision="$(git -C "$repo_dir" rev-parse --verify "${revision}^{commit}")" || return 1
+        update_running_git_gateway "$4" "$5" "$revision" || return 1
+    fi
+    if [[ "$ref" != main ]]; then
+        installer_step "Checking out ${ref}" git -C "$repo_dir" checkout --detach "$revision"
+    fi
+}
+
 checkout_git_openclaw_ref() {
     local repo_dir="$1" ref="$2"
     local original_head="" original_status="" branch_worktree=""
@@ -423,21 +437,34 @@ checkout_git_openclaw_ref() {
             installer_error "Requested git version is not a commit: ${ref}"
             return 1
         fi
-        installer_step "Checking out ${ref}" git -C "$repo_dir" checkout --detach "$ref"
+        select_git_install_revision "$repo_dir" "$ref" "$ref" "${3:-}" "${4:-}" || return 1
         GIT_REF_KIND="immutable"
         return 0
     fi
 
-    # Detach branches owned by another worktree instead of moving its ref.
-    # Main still selects the local branch before the optional remote rebase.
-    if [[ "$(git -C "$repo_dir" symbolic-ref --quiet HEAD || true)" != "refs/heads/$ref" ]]; then
-        branch_worktree="$(git -C "$repo_dir" branch --list "$ref" --format='%(worktreepath)')"
-    fi
-
     if [[ "$ref" == "main" ]]; then
+        if [[ "$(git -C "$repo_dir" symbolic-ref --quiet HEAD || true)" != "refs/heads/main" ]]; then
+            branch_worktree="$(git -C "$repo_dir" branch --list main --format='%(worktreepath)')"
+        fi
         installer_step "Fetching requested version" git -C "$repo_dir" fetch --no-tags origin "refs/heads/main:refs/remotes/origin/main"
         local checkout_args=(main)
-        [[ -z "$branch_worktree" ]] || checkout_args=(--detach refs/heads/main)
+        local main_ref=refs/heads/main
+        if [[ -n "$branch_worktree" ]]; then
+            checkout_args=(--detach refs/heads/main)
+        elif ! git -C "$repo_dir" show-ref --verify --quiet refs/heads/main; then
+            checkout_args=(-b main refs/remotes/origin/main)
+            main_ref=refs/remotes/origin/main
+        fi
+        if [[ "${gateway_before_install:-}" == verify-release ]]; then
+            if [[ "$GIT_UPDATE" == 1 ]] && ! git -C "$repo_dir" merge-base --is-ancestor origin/main "$main_ref"; then
+                if ! git -C "$repo_dir" merge-base --is-ancestor "$main_ref" origin/main; then
+                    installer_error "Local main has diverged. Retry with --version and the Git commit already running."
+                    return 1
+                fi
+                main_ref=refs/remotes/origin/main
+            fi
+            select_git_install_revision "$repo_dir" "$ref" "$main_ref" "${3:-}" "${4:-}" || return 1
+        fi
         installer_step "Checking out main" git -C "$repo_dir" checkout "${checkout_args[@]}"
         if [[ "$GIT_UPDATE" == "1" ]]; then
             if ! original_head="$(git -C "$repo_dir" rev-parse --verify HEAD 2>/dev/null)" ||
@@ -453,6 +480,9 @@ checkout_git_openclaw_ref() {
                 fi
                 return 1
             fi
+        fi
+        if [[ "${gateway_before_install:-}" != verify-release ]]; then
+            select_git_install_revision "$repo_dir" "$ref" HEAD "${3:-}" "${4:-}" || return 1
         fi
         GIT_REF_KIND="moving"
         return 0
@@ -470,9 +500,7 @@ checkout_git_openclaw_ref() {
         if remote_refs="$(probe_git_remote_ref "$repo_dir" "refs/${namespace}/${ref}")"; then
             if [[ "$namespace" == "heads" ]]; then
                 installer_step "Fetching requested version" git -C "$repo_dir" fetch --no-tags origin "refs/heads/${ref}:refs/remotes/origin/${ref}"
-                local checkout_args=(-B "$ref")
-                [[ -z "$branch_worktree" ]] || checkout_args=(--detach)
-                installer_step "Checking out ${ref}" git -C "$repo_dir" checkout "${checkout_args[@]}" "origin/$ref"
+                select_git_install_revision "$repo_dir" "$ref" "refs/remotes/origin/$ref" "${3:-}" "${4:-}" || return 1
                 GIT_REF_KIND="moving"
             else
                 local tag_depth="" tag_commit=""
@@ -488,7 +516,7 @@ checkout_git_openclaw_ref() {
                     installer_error "Requested git version is not a commit: ${ref}"
                     return 1
                 fi
-                installer_step "Checking out ${ref}" git -C "$repo_dir" checkout --detach "refs/tags/${ref}"
+                select_git_install_revision "$repo_dir" "$ref" "refs/tags/${ref}" "${3:-}" "${4:-}" || return 1
                 GIT_REF_KIND="immutable"
             fi
             return 0
@@ -505,11 +533,18 @@ checkout_git_openclaw_ref() {
     return 1
 }
 
+git_install_checkout_status() {
+    local repo_dir="$1" status
+    shift
+    status="$(git -C "$repo_dir" status --porcelain "$@")" || return $?
+    printf '%s\n' "$status" | sed '/^?? \.openclaw-launcher$/d'
+}
+
 classify_git_install_checkout() {
     local repo_dir="$1" ref="$2" status
     GIT_REF_KIND=""
     if [[ "$ref" =~ ^[[:xdigit:]]{40}$ ]]; then
-        if ! status="$(git -C "$repo_dir" status --porcelain --untracked-files=normal)"; then
+        if ! status="$(git_install_checkout_status "$repo_dir" --untracked-files=normal)"; then
             installer_error "Cannot install commit $ref: could not check the checkout for local changes."
             return 1
         fi
@@ -517,11 +552,30 @@ classify_git_install_checkout() {
         installer_error "Cannot install commit $ref: the checkout has local changes. Commit or stash them (including untracked files), or choose a clean --git-dir."
         return 1
     fi
-    [[ -n "$(git -C "$repo_dir" status --porcelain 2>/dev/null || true)" ]] || return 0
+    [[ -n "$(git_install_checkout_status "$repo_dir" 2>/dev/null || true)" ]] || return 0
     if git -C "$repo_dir" symbolic-ref --quiet HEAD >/dev/null; then
         GIT_REF_KIND="moving"
     else
         GIT_REF_KIND="immutable"
+    fi
+}
+
+activate_git_checkout_cli() {
+    local node_bin="$1" repo_dir="$2" before_activation="${3:-}" wrapper="${4:-}"
+    if [[ -d "$wrapper" ]]; then
+        installer_error "Cannot install the OpenClaw command at $wrapper because it is a directory."
+        return 1
+    fi
+    if ! OPENCLAW_RELEASE_LAUNCHER_FORWARDED=1 "$node_bin" "$repo_dir/dist/entry.js" --version >/dev/null 2>&1; then
+        installer_error "Git replacement failed CLI verification"
+        return 1
+    fi
+    if [[ -n "$before_activation" ]]; then "$before_activation" "$node_bin" "$repo_dir" || return $?; fi
+    if [[ -n "$wrapper" ]]; then publish_executable_wrapper "$wrapper" "$node_bin" "$repo_dir/dist/entry.js" || return 1; fi
+    [[ "${5:-}" != forwarding ]] || return 0
+    rm -f "$repo_dir/.openclaw-launcher" || return $?
+    if [[ -d "$repo_dir/.git" ]]; then
+        rm -f "$repo_dir/.git/openclaw-launcher" || return $?
     fi
 }
 

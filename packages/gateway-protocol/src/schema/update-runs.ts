@@ -285,9 +285,14 @@ export const UpdateRecoveryCleanupParamsSchema = Type.Union([
   }),
 ]);
 
-export const UpdateRunsGetParamsSchema = closedObject({ runId });
+export const UpdateRunsGetParamsSchema = closedObject({
+  runId,
+  /** Also return a redacted Markdown debug report for this run. */
+  debugReport: Type.Optional(Type.Literal(true)),
+});
 export const UpdateRunsGetResultSchema = closedObject({
   run: Type.Union([UpdateRunRecordSchema, Type.Null()]),
+  debugReport: Type.Optional(Type.String({ maxLength: 8192 })),
 });
 export const UpdateRunsListParamsSchema = closedObject({
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
@@ -304,7 +309,8 @@ export const UpdateRunChangedEventSchema = closedObject({
 
 /** Existing update.run response fields remain available alongside the durable run identity. */
 export const UpdateRunResultSchema = closedObject({
-  runId,
+  // Refusals before run creation have no ID; ledger and event IDs remain required.
+  runId: Type.Union([runId, Type.Null()]),
   ok: Type.Boolean(),
   result: Type.Unknown(),
   ackDelivered: Type.Optional(Type.Boolean()),

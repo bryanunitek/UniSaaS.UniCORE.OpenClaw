@@ -10,6 +10,7 @@ import {
   withinTest,
 } from "../../../test/helpers/promise.js";
 import { createAgent } from "../../agents/agent-create.js";
+import * as deletionDatabases from "../../agents/agent-delete-databases.js";
 import { getActiveNativeAttempt } from "../../agents/embedded-agent-runner/run-state.js";
 import {
   clearTestEmbeddedRun as clearActiveEmbeddedRun,
@@ -52,6 +53,7 @@ import * as agentExecutions from "../../state/openclaw-agent-execution.js";
 import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
 import { readAgentDeletionJournal } from "../../test-utils/agent-deletion-journal.js";
 import { loadBundledPluginFacade } from "../../test-utils/bundled-plugin-public-surface.js";
+import { captureEnv } from "../../test-utils/env.js";
 import {
   withOpenClawTestState,
   type OpenClawTestState,
@@ -62,6 +64,7 @@ import * as deletionRecovery from "../server-agent-deletion-recovery.js";
 import { createGatewayMemoryCloseRegistryFactory } from "../server-close.memory.test-support.js";
 import { startGatewayServer } from "../server.js";
 import { connectGatewayClient, disconnectGatewayClient } from "../test-helpers.e2e.js";
+import * as agentConfig from "./agents-config-mutations.js";
 import {
   createDeletionCron,
   deletionGatewayEnv,
@@ -98,6 +101,9 @@ function deletionClient(
     delete: (options?: Parameters<typeof rpc>[2]) =>
       rpc("agents.delete", { agentId, deleteFiles: true }, options),
     async recreate() {
+      expect(process.env.OPENCLAW_DISABLE_BUNDLED_PLUGINS).toBe(
+        deletionGatewayEnv.OPENCLAW_DISABLE_BUNDLED_PLUGINS,
+      );
       await expect(rpc("agents.create", { name: agentId, workspace })).resolves.toMatchObject({
         ok: true,
         agentId,
@@ -153,6 +159,28 @@ async function exerciseLateSessionWritesDuringDeletion(params: {
         }
         return result;
       });
+    // Refuse one ownership read after the real roster write, without replaying that write.
+    const prepare = deletionDatabases.prepareAgentDeleteDatabases;
+    const removeEntry = agentConfig.deleteAgentConfigEntry;
+    using rosterWrite = vi.spyOn(agentConfig, "deleteAgentConfigEntry");
+    using planning = vi.spyOn(deletionDatabases, "prepareAgentDeleteDatabases");
+    if (iteration === 1) {
+      planning.mockImplementationOnce(async (...args) => {
+        const plan = await prepare(...args);
+        const deletion = args[4];
+        if (!deletion) {
+          throw new Error("missing deletion owner");
+        }
+        rosterWrite.mockImplementationOnce(async (input) => {
+          const committed = await removeEntry(input);
+          vi.spyOn(deletion, "assertCurrentAsync").mockRejectedValueOnce(
+            new WorkerTaskError("worker task capacity reached", "overloaded"),
+          );
+          return committed;
+        });
+        return plan;
+      });
+    }
     const realCaptureCleanup = agentExecutions.captureAgentDeletionDatabaseExecution;
     let purgeHeld = false;
     const captureCleanup = vi
@@ -200,9 +228,12 @@ async function exerciseLateSessionWritesDuringDeletion(params: {
 
       await reach(purgeCaptured.promise, "deletion did not capture its purge executor");
       expect(readAgentDeletionJournal(agentId)?.phase).toBe("retiring");
+      expect(getRuntimeConfig().agents?.entries).toHaveProperty(agentId);
       await refuseLatePatch("during-purge");
       releasePurge.resolve();
       expectDeletionResult(await withinTest(deleting, signal), workspace);
+      expect(rosterWrite).toHaveBeenCalledTimes(1);
+      expect(getRuntimeConfig().agents?.entries).not.toHaveProperty(agentId);
       expect(readAgentDeletionJournal(agentId)?.cleanupCompleted).toBe(true);
       await expectDeletedStorage(state, agentId, workspace, databasePath);
     } finally {
@@ -523,6 +554,13 @@ it.for(["active", "restart-draining"] as const)(
                     },
                   },
                 };
+                // The real Memory fixture enables bundled plugins only for the held scan.
+                using memoryEnv = new DisposableStack();
+                const selectors = captureEnv([
+                  "OPENCLAW_DISABLE_BUNDLED_PLUGINS",
+                  "OPENCLAW_BUNDLED_PLUGINS_DIR",
+                ]);
+                memoryEnv.defer(() => selectors.restore());
                 const createMemory = createGatewayMemoryCloseRegistryFactory(memoryConfig);
                 const memory = createMemory(async () => {});
                 const priorMemoryCapabilities = [...registry.memoryCapabilities];
@@ -598,7 +636,6 @@ it.for(["active", "restart-draining"] as const)(
                   expect(readAgentDeletionJournal(agentId)?.cleanupCompleted).toBe(true);
                   expect(readMemoryLeases()).toEqual([]);
                   await expectDeletedStorage(state, agentId, workspace, databasePath);
-                  await operations.recreate();
                 } finally {
                   releaseScan.resolve();
                   await Promise.allSettled([deletingRecreated]);
@@ -608,6 +645,8 @@ it.for(["active", "restart-draining"] as const)(
                   await memory.runtime.closeAllMemorySearchManagers?.();
                   await disposePluginRegistryInstances(memory.registry);
                 }
+                memoryEnv.dispose();
+                await operations.recreate();
                 await exerciseLateSessionWritesDuringDeletion({
                   state,
                   client: operations,

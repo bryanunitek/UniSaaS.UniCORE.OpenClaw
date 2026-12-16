@@ -15,8 +15,8 @@ import {
   type CodexPluginConfig,
 } from "./src/app-server/config.js";
 import { joinPresentSections } from "./src/app-server/developer-instruction-sections.js";
-import { filterCodexDynamicTools } from "./src/app-server/dynamic-tool-profile.js";
 import { createCodexDynamicToolBridge } from "./src/app-server/dynamic-tools.js";
+import { filterCodexDynamicTools } from "./src/app-server/filter-dynamic-tools.js";
 import {
   flattenCodexDynamicToolFunctions,
   type CodexDynamicToolSpec,
@@ -177,3 +177,6 @@ export const loadNativeCommandGatewayTestFixture = () =>
 
 export const loadCodexSharedClientShutdownTestFixture = () =>
   import("./src/app-server/shared-client-shutdown.test-support.js");
+
+export const loadCodexResetIsolationTestFixture = () =>
+  import("./native-reset-isolation.test-api.js");

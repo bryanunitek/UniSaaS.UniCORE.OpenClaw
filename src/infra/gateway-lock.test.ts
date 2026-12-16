@@ -12,10 +12,8 @@ import {
 } from "../../test/helpers/promise.js";
 import { createEnteredGate } from "../agents/entered-gate.test-support.js";
 import { resolveStateDir } from "../config/paths.js";
-import {
-  resolveDaemonRuntimePinStorePath,
-  withDaemonRuntimePinStore,
-} from "../daemon/runtime-pin-store.js";
+import { resolveDaemonRuntimePinStorePath } from "../daemon/runtime-pin-paths.js";
+import { withDaemonRuntimePinStore } from "../daemon/runtime-pin-store.js";
 import { runWithProcessCleanupBudget } from "../process/supervisor/cleanup-budget.js";
 import {
   closeOpenClawAgentDatabaseByPathAsync,
@@ -466,6 +464,15 @@ it.each([
     }
   },
 );
+
+it("reports the recorded folder for a live Gateway lock without an explicit role", async () => {
+  const env = await makeEnv();
+  const { lockPath, configPath, stateDir } = resolveLockPath(env);
+  const owner = createLockPayload({ configPath, startTime: 111, port: 48789 });
+  await fs.writeFile(lockPath, JSON.stringify({ ...owner, stateDir }));
+  mockProcessIdentity(["openclaw-gateway"], 111);
+  expect((await readActiveGatewayLockIdentity(observation(env)))?.stateDir).toBe(stateDir);
+});
 
 it("serializes concurrent stale-lock reclamation", async () => {
   const env = await makeEnv();

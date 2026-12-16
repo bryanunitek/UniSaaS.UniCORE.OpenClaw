@@ -31,6 +31,7 @@ import {
   buildDeveloperInstructions,
   resolveCodexOpenClawBaseInstructions,
 } from "./thread-prompt.js";
+import { CODEX_DIRECT_TOOL_ENDPOINT_THREAD_CONFIG } from "./thread-requests.js";
 
 export async function prepareCodexAttemptContext(
   runtime: CodexAttemptRuntime,
@@ -39,6 +40,7 @@ export async function prepareCodexAttemptContext(
   const {
     connection,
     runtimeParams,
+    preparedRuntimePrompt,
     effectiveContextWindowInfo,
     effectiveContextTokenBudget,
     effectiveRuntimeProviderId,
@@ -129,6 +131,10 @@ export async function prepareCodexAttemptContext(
     // as dynamic tools already receive it; the shared hook builder adds its currency guard.
     ...(params.memoryAudience ? { memoryAudience: params.memoryAudience } : {}),
     sandboxed: sandbox?.enabled === true,
+    readOnly:
+      params.hostCapabilities.readOnly !== false ||
+      connection.sessionPermissionPolicy?.mode === "read-only" ||
+      connection.appServer.sandbox === "read-only",
     ...hookContextWindowFields,
   };
   const hookRunner = getAgentHarnessHookRunner();
@@ -205,7 +211,7 @@ export async function prepareCodexAttemptContext(
       // The lifecycle restores this section to creation policy if no relay is selected.
       omitConversationTurnContext: true,
       dynamicTools: toolBridge.specs,
-      nativeCodeModeEnabled: runtime.nativeToolSurfaceEnabled,
+      nativeCodeModeEnabled: runtime.nativeToolSurfaceEnabled && !attemptTools.directToolEndpoint,
       nativeCodeModeOnlyEnabled:
         runtime.nativeToolSurfaceEnabled && connection.appServer.codeModeOnly,
     }),
@@ -215,6 +221,8 @@ export async function prepareCodexAttemptContext(
   // early reports. Reports adopt the lifecycle's own render once the thread is ready.
   const startupBinding = connection.mutable.startupBinding;
   const openClawBaseInstructions = resolveCodexOpenClawBaseInstructions(runtimeParams, {
+    preparedRuntimePrompt,
+    config: attemptTools.directToolEndpoint ? CODEX_DIRECT_TOOL_ENDPOINT_THREAD_CONFIG : undefined,
     dynamicTools: toolBridge.specs,
     nativeCodeModeEnabled: runtime.nativeToolSurfaceEnabled,
     nativeModelProvider:

@@ -210,8 +210,17 @@ for sessions someone is watching in the Control UI, and a terminal digest when a
 observed run ends. Sessions nobody watches have no health, so they match only run
 and pull-request rules. Reads follow the current caller's session visibility; board specs and
 pins follow the Gateway's trusted-operator model. Interactive edits are admitted
-under the caller's live authority immediately before the write. Draft and
-incognito sessions never enter a Sessions board or its facts reads.
+under the caller's live authority immediately before the write. Agent tools require explicitly
+submitted session references to be readable, including references already saved on a board.
+Trusted operator edits validate new references and retain existing picks when their facts
+are temporarily unavailable.
+Agent tools receive the dock's `agentSessionKey` only when their session policy
+allows reading it.
+An edit that omits unreadable saved references preserves them. Sandboxed agents
+can recall eligible shared sessions created by the authenticated requester when
+the current conversation is private, subject to the same session and
+agent-to-agent policies as the core history tool. Draft and incognito sessions
+never enter a Sessions board or its facts reads.
 
 New Sessions boards use these columns, in this order:
 
@@ -304,7 +313,10 @@ columns, rules, scope, or pins using these tools:
 
 These three tools are available to every agent once the plugin is enabled; unlike
 the card tools they need no `tools.allow` entry, so the Board agent works out of
-the box. Omit `boardId` only when exactly one Sessions board exists. The dock attaches page
+the box. Read and move follow the calling agent's [session-tool visibility](/concepts/session-tool),
+including `tools.sessions.visibility` and `tools.agentToAgent`. Sessions outside
+that scope cannot be read or pinned, including by the Board agent.
+Omit `boardId` only when exactly one Sessions board exists. The dock attaches page
 context to the conversation, but plugin tools do not receive that context as a
 structured argument. With several Sessions boards, the agent must pass the board
 id from that context or from `workboard_boards`.
@@ -422,7 +434,9 @@ or saved board metadata. Each board has a primary
 sidebar. The previously shipped `/workboard?board=<boardId>` form remains a
 compatibility alias and redirects to that page while preserving other query
 parameters. If a link points to an unavailable board, its address stays in place.
-Choose **View all boards** to open `/workboard`.
+Choose **View all boards** to open `/workboard`. Opening a card adds it to the
+page address, so reloading returns to its details if it is still visible.
+Closing the details removes the card from the address without clearing other filters.
 
 A board can store an `automationJobId` reference to the automation job that
 owns its AI-categorization prompt, model, schedule, and run history. The board
@@ -436,7 +450,10 @@ still active, the lifecycle sweep nudges the automation when it records the term
 outcome. The automation's schedule remains the backstop. Disabled and auto-disabled
 automations are never nudged. Deleting
 the board does not delete or otherwise mutate the
-operator-owned automation job.
+operator-owned automation job. To remove just the link, open **Edit board**,
+select **Unlink** beside the automation's name, and save. With
+`workboard.boards.upsert`, send `"automationJobId": null` to unlink; omitting
+the field keeps the link. The automation keeps its own schedule.
 
 Cards are stored in the plugin's own Gateway state and move with the rest of
 that Gateway's OpenClaw state (see [Storage](#storage)).
@@ -537,6 +554,10 @@ notification subscriptions. Use a shorter ID if admission rejects it; IDs are ne
 truncated. Metadata trimming preserves the completion's new notification and proof,
 discarding older history as needed. If those records cannot fit, completion fails
 without saving the card.
+
+A `running` card already counts toward its assigned agent's [active card limit](#worker-selection).
+That agent can use `workboard_claim` to claim the card without taking another slot
+if it has no claim. Claiming new work still requires a free slot.
 
 Claimed cards reject agent-tool mutations from other agents unless the caller
 holds the claim token returned by `workboard_claim`. Every card returned by an
@@ -755,6 +776,9 @@ Select the chip to open that card’s details on its board, or open its link in
 a new tab. A board link without a card still opens the board. Opening a card outside
 the current agent filter switches the board to **All agents** without changing
 the selected chat agent.
+
+When a card link shows **Card unavailable**, its address stays in place. Choose
+**View board** to open the board without the card link.
 
 Opening a card loads its linked session details independently of the sidebar's
 agent filter and pagination. While details are loading or unavailable, the

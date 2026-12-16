@@ -2,15 +2,20 @@ import {
   resolveResponsesOutputIdentityRetry,
   WEBSOCKET_NON_RETRYABLE_CLOSE_ERROR_CODE,
 } from "@openclaw/ai/diagnostics";
-import { isProviderRefusalAssistantError } from "@openclaw/llm-core/diagnostics";
+import {
+  isProviderRefusalAssistantError,
+  REASONING_DISABLED_ERROR_CODE,
+} from "@openclaw/llm-core/diagnostics";
 import { TOOL_REPEAT_LIMIT_CODE } from "../../../packages/agent-core/src/tool-repeat-guard.js";
 import { classifyFailoverSignal } from "../../agents/failover/classify.js";
 import {
   extractFailoverHttpStatus,
   shouldRetryFailoverSignal,
 } from "../../agents/failover/retry-evidence.js";
+import { extractFailoverSignalDetails } from "../../agents/failover/signal-details.js";
 import { isSessionTranscriptTurnMismatchErrorMessage } from "../../agents/sessions/transcript-turn-error.js";
 import { isLocalStorageOutcomeError } from "../../infra/sqlite-error-diagnostics.js";
+import { PROVIDER_CYBER_POLICY_ERROR_CODE } from "../../shared/assistant-error-format.js";
 import {
   DEGENERATE_OUTPUT_ERROR_CODE,
   PROVIDER_FAILURE_WITH_OUTPUT_ERROR_CODE,
@@ -20,6 +25,7 @@ import {
 } from "../types.js";
 
 const TERMINAL_ASSISTANT_ERROR_CODES = new Set([
+  REASONING_DISABLED_ERROR_CODE,
   TOOL_REPEAT_LIMIT_CODE,
   REPETITIVE_OUTPUT_ERROR_CODE,
   // Blank tool-call output is a model fault, not a transport one. Only the embedded
@@ -28,6 +34,7 @@ const TERMINAL_ASSISTANT_ERROR_CODES = new Set([
   PROVIDER_FAILURE_WITH_OUTPUT_ERROR_CODE,
   PROVIDER_POST_DISPATCH_AMBIGUITY_ERROR_CODE,
   WEBSOCKET_NON_RETRYABLE_CLOSE_ERROR_CODE,
+  PROVIDER_CYBER_POLICY_ERROR_CODE,
 ]);
 
 /**
@@ -75,6 +82,7 @@ export function isRetryableAssistantError(message: AssistantHistoryMessage): boo
     provider: message.provider,
     code: message.errorCode,
     errorType: message.errorType,
+    details: extractFailoverSignalDetails(message.errorBody),
     ...(status === undefined ? {} : { status }),
   };
   const classification = classifyFailoverSignal(signal);

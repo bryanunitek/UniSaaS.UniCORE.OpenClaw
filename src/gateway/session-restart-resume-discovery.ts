@@ -1,3 +1,4 @@
+import { resolveSubagentChildAuthority } from "../agents/subagents/registry/subagent-child-owner-match.js";
 import { getSubagentRunsForRequesterSession } from "../agents/subagents/registry/subagent-registry-memory.js";
 import type { resolveSessionYieldWait } from "../agents/subagents/registry/subagent-registry-read.js";
 import type { SubagentRunRecord } from "../agents/subagents/registry/subagent-registry.types.js";
@@ -5,8 +6,10 @@ import { readSessionEntrySummariesInWorker } from "../config/sessions/session-en
 import { listOrphanedSessionPendingInputTargets } from "../config/sessions/session-pending-input-withdrawal.js";
 import { isRestartRecoveryPending } from "../config/sessions/session-restart-recovery.js";
 import {
+  completeRestartResumeMarkerFromOriginalRun,
   createRestartResumeMarker,
   hasAdmittedRestartSource,
+  hasCompletedPendingFinalDeliveryForRun,
   isRestartResumeEntryOutOfScope,
   restartResumeMarkerMatchesRun,
 } from "../config/sessions/session-restart-resume-scope.js";
@@ -34,14 +37,18 @@ export type RestartStoreTarget = {
   storePath: string;
   env?: NodeJS.ProcessEnv;
 };
-export type PreparedRestartSession = { ready: Deferred; requested: Deferred };
+export type PreparedRestartSession = {
+  ready: Deferred;
+  requested: boolean;
+  predecessors?: ReadonlySet<PreparedRestartSession>;
+};
 
 export type PreparedRestartStore = {
   target: RestartStoreTarget;
   windows?: GatewayRestartResumeWindow[];
   entries: Awaited<ReturnType<typeof readSessionEntrySummariesInWorker>>;
   orphaned: Awaited<ReturnType<typeof listOrphanedSessionPendingInputTargets>>;
-  /** Orphaned sessions whose queued input belongs to another restart resume scope. */
+  queuedInputDiscoveryComplete: boolean;
   outOfScope: Set<string>;
   sessions: Map<string, PreparedRestartSession>;
 };
@@ -53,17 +60,18 @@ type RestartStorePreparation = Pick<RestartResumeParams, "signal" | "log"> & {
 export async function discoverRestartSessionStores(
   params: RestartResumeParams,
   env?: NodeJS.ProcessEnv,
+  physicalAgentId?: string,
 ): Promise<RestartStoreTarget[]> {
   const { context, signal } = params;
   signal.throwIfAborted();
   const cfg = context.getRuntimeConfig();
+  const configured = listConfiguredSessionStoreAgentIds(cfg);
+  const agentIds =
+    physicalAgentId && !cfg.session?.store
+      ? configured.filter((id) => id === physicalAgentId)
+      : configured;
   const inventory = prepareSessionStoreTargetInventoryRead(
-    prepareSessionStoreTargetInventory(
-      cfg,
-      listConfiguredSessionStoreAgentIds(cfg),
-      env,
-      "configured",
-    ),
+    prepareSessionStoreTargetInventory(cfg, agentIds, env, "configured"),
   );
   return inventory.withRead(
     async (snapshot) =>
@@ -86,9 +94,11 @@ async function prepareRestartStore(
 ): Promise<PreparedRestartStore | undefined> {
   const { signal, log } = params;
   let orphaned: PreparedRestartStore["orphaned"] = [];
+  let queuedInputDiscoveryComplete = false;
   try {
     orphaned = await listOrphanedSessionPendingInputTargets(target);
     signal.throwIfAborted();
+    queuedInputDiscoveryComplete = true;
   } catch (error) {
     signal.throwIfAborted();
     log.warn(`Skipped queued input recovery for agent ${target.agentId}: ${String(error)}`);
@@ -121,6 +131,8 @@ async function prepareRestartStore(
               for (const child of getSubagentRunsForRequesterSession(sessionKey)) {
                 if (
                   child.requesterSettleWake ||
+                  (child.lateExecCompletion?.pendingMessage !== undefined &&
+                    !child.lateExecCompletion.settled) ||
                   child.delivery?.status === "pending" ||
                   child.delivery?.status === "in_progress"
                 ) {
@@ -158,10 +170,11 @@ async function prepareRestartStore(
     target,
     ...selected,
     orphaned,
+    queuedInputDiscoveryComplete,
     sessions: new Map(
       [...selected.entries, ...orphaned].map(({ sessionKey }) => [
         sessionKey,
-        { ready: createDeferredCore(), requested: createDeferredCore() },
+        { ready: createDeferredCore(), requested: false },
       ]),
     ),
     windows:
@@ -186,18 +199,8 @@ export async function prepareRestartStores(
   return prepared;
 }
 
-// Old shutdown bumped updatedAt, but abandoned cycles can survive for weeks. Limit adoption
-// to six hours before process start; longer stops lose this one-time upgrade resume.
-// Remove this bridge once stable includes the graceful-restart redesign (#185730).
 const LEGACY_RESTART_RESUME_WINDOW_MS = 6 * 60 * 60 * 1000;
 
-/**
- * What a startup session resumes under: its shutdown marker, a parked yield, a run orphaned
- * in a recorded crash window, or a recent legacy cycle. Work from another restart resume scope
- * was ended by the supervisor (for example by an explicit stop): it is `stale`, cleared without
- * resuming, and the session's queued input ends. Recovered markers carry the current scope, so
- * another restart under the same scope still resumes them.
- */
 export function resolveStartupRestartMarker(
   selected: InternalSessionEntry,
   sameRunAsSnapshot: boolean,
@@ -218,7 +221,6 @@ export function resolveStartupRestartMarker(
     selected.lifecycleRunId &&
     sameRunAsSnapshot &&
     selected.status === undefined &&
-    // A crashed child resumes only while its open registry row still owes this exact run.
     (!skip ||
       (skip === "subagent" &&
         retained !== undefined &&
@@ -244,6 +246,14 @@ export function resolveStartupRestartMarker(
   ) {
     return { orphanedRun, marker: undefined, reason: "marker-run-completed" };
   }
+  if (
+    sameRunAsSnapshot &&
+    !parked &&
+    !skip &&
+    hasCompletedPendingFinalDeliveryForRun(selected, savedMarker?.sourceRunId ?? orphanedRun)
+  ) {
+    return { orphanedRun, marker: undefined, reason: "reply-completed" };
+  }
   const inCrashWindow = windows?.some(
     (window) =>
       selected.startedAt !== undefined &&
@@ -258,8 +268,15 @@ export function resolveStartupRestartMarker(
     inCrashWindow || parked
       ? (retained?.requesterOperatorSource ?? crashed?.admittedSource)
       : ({ kind: "unavailable", reason: "no-source" } as const);
+  const resumedMarker =
+    savedMarker &&
+    sameRunAsSnapshot &&
+    retained &&
+    resolveSubagentChildAuthority(retained, selected).status === "verified"
+      ? completeRestartResumeMarkerFromOriginalRun(selected, savedMarker, retained)
+      : savedMarker;
   const marker =
-    savedMarker ??
+    resumedMarker ??
     (parked ||
     (orphanedRun && (inCrashWindow || !skip)) ||
     (selected.mainRestartRecovery &&

@@ -4,9 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createMcpLoopbackServerConfig,
+  createMcpAttachGrantServerConfig,
+} from "../gateway/mcp-http.loopback-runtime.js";
 import type { BundleMcpConfig } from "../plugins/bundle-mcp.types.js";
 import { withPluginRuntimeRegistryScope } from "../plugins/runtime/gateway-request-scope.js";
 import {
+  normalizeCodexMcpServerConfig,
   loadCodexBundleMcpApprovalConfig,
   loadCodexBundleMcpThreadConfigCore,
 } from "./codex-mcp-config.js";
@@ -201,7 +206,6 @@ describe("loadCodexBundleMcpThreadConfigCore", () => {
     const cfg = configured({ docs: { enabled: false, url: "https://configured.example.com/mcp" } });
 
     expect((await load({ cfg })).configPatch).toBeUndefined();
-    // The session enables the configured server, which then owns the name.
     const enabled = await load({ cfg, toolOverrides: { mcpServers: { docs: true } } });
     expect(enabled.configPatch).toBeUndefined();
     expect(enabled.userStaticServerNames).toEqual(["docs"]);
@@ -219,7 +223,6 @@ describe("loadCodexBundleMcpThreadConfigCore", () => {
       }),
     });
 
-    // Codex would merge a bundled stdio `gbrain` into the configured HTTP one.
     expectServers(loaded, { notes: { url: "https://notes.example.com/mcp" } });
     expect(loaded.userStaticServerNames).toEqual(["gbrain"]);
     expect(loaded.staticServerNames).toEqual(["gbrain", "notes"]);
@@ -384,5 +387,17 @@ describe("loadCodexBundleMcpThreadConfigCore", () => {
       expect(loaded.fingerprint).toBe(withoutScopedConfig.fingerprint);
       expect(loaded.staticServerNames).toEqual(["search"]);
     });
+  });
+});
+
+it.each([
+  ["loopback", createMcpLoopbackServerConfig],
+  ["attach grant", createMcpAttachGrantServerConfig],
+] as const)("projects the gateway %s config into Codex", (_, build) => {
+  const { openclaw } = build(18789).mcpServers;
+  expect(normalizeCodexMcpServerConfig("openclaw", openclaw)).toMatchObject({
+    url: "http://127.0.0.1:18789/mcp",
+    bearer_token_env_var: "OPENCLAW_MCP_TOKEN",
+    default_tools_approval_mode: "approve",
   });
 });

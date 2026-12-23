@@ -47,7 +47,8 @@ type ReservationTiming = AgentDatabaseWriteTiming & {
 
 const MAX_BACKGROUND_DEFERRAL_MS = 5_000;
 
-/** Unknown aliases keep invocation order only through discovery and native-turn reservation. */
+export type AgentBackgroundWriteBudget = { deferredMs: number };
+
 function acquireAgentDatabaseWriter<T, Prepared>(
   prepared: Prepared | undefined,
   prepare: () => Promise<Prepared>,
@@ -68,7 +69,6 @@ function acquireAgentDatabaseWriter<T, Prepared>(
       }
       signal?.throwIfAborted();
       const selected = prepared ?? (await prepare());
-      // Return the operation inside a value: the acquisition must never await its settlement.
       return { operation: reserve(selected) };
     } finally {
       if (admission.acquisition === acquired.promise) {
@@ -80,12 +80,15 @@ function acquireAgentDatabaseWriter<T, Prepared>(
   return pending.then(({ operation }) => operation);
 }
 
+function currentHolder(storePath: string) {
+  return admission.queues.get(storePath)?.holders?.at(-1)?.timing;
+}
+
 function observeBlockingWriter(storePath: string, observed: ReservationTiming): void {
-  const holder = admission.queues.get(storePath)?.holder;
+  const holder = currentHolder(storePath);
   if (!holder || observed.holderAtEnqueue) {
     return;
   }
-  // Retain only attribution, not the holder's timing or its own blocking chain.
   observed.blockingOperation = holder?.operation;
   observed.blockingCaller = holder?.caller;
   observed.blockingWorker = holder?.worker;
@@ -124,8 +127,6 @@ function observeWriteAdmission<T>(
   observed.operation ??= operation;
   observed.caller ??= caller;
   observed.worker ??= worker;
-  // Supplied timing belongs to the session-write diagnostic owner, or to an
-  // enclosing observer here. Neither route should emit a second holder warning.
   if (timing) {
     return run(observed);
   }
@@ -178,9 +179,7 @@ function observeWriteAdmission<T>(
         fields,
         "slow agent database reservation",
       );
-    } catch {
-      // Diagnostics must not replace the settled result or its original failure.
-    }
+    } catch {}
   };
   return run(observed).then(
     (value) => {
@@ -214,7 +213,6 @@ export function runOpenClawAgentWriteAdmission<T>(
   );
 }
 
-/** A selector joins invocation order before discovering its physical writer. */
 export function runOpenClawAgentPreparedWriteAdmission<
   Source extends { options: OpenClawAgentDatabaseOptions; identity: DatabasePathIdentity },
   T,
@@ -247,7 +245,6 @@ export function runOpenClawAgentPreparedWriteAdmission<
   );
 }
 
-/** A captured physical actor needs no logical agent or ambient path resolution. */
 export function runOpenClawAgentPathWriteAdmission<T>(
   pathname: string,
   run: (identity: DatabasePathIdentity, assertCurrent: () => void) => Promise<T> | T,
@@ -310,7 +307,6 @@ async function runAgentDatabasePathWriteAdmission<T>(
       }
     };
     observeBlockingWriter(storePath, observed);
-    // Cold tasks may need a host write before releasing their admission turn.
     return runWithSqliteDatabaseAdmissionTurn(
       [pathname],
       () =>
@@ -319,13 +315,12 @@ async function runAgentDatabasePathWriteAdmission<T>(
           storePath,
           label: "agent database write admission",
           keys: concurrentBoardReads ? ["transcript"] : undefined,
-          // Worker callbacks inherit their parent's async context, but not its native
-          // writer lock. Their foreground writes must queue, never reenter that owner.
-          reentrant: reentrant && !admission.queues.get(storePath)?.holder?.worker,
+          reentrant: reentrant && !currentHolder(storePath)?.worker,
           fn: async () => {
             const queue = admission.queues.get(storePath)!;
-            const previousHolder = queue.holder;
-            queue.holder = observed;
+            const holders = (queue.holders ??= []);
+            const holder = { timing: observed };
+            holders.push(holder);
             try {
               if (worker && !retained) {
                 if (identity.key.startsWith("file:")) {
@@ -372,7 +367,11 @@ async function runAgentDatabasePathWriteAdmission<T>(
               }
               return await run(currentIdentity, assertCurrent);
             } finally {
-              queue.holder = previousHolder;
+              if (holders.at(-1) === holder) {
+                holders.pop();
+              } else {
+                holders.splice(holders.indexOf(holder), 1);
+              }
             }
           },
           timing: observed,
@@ -397,12 +396,10 @@ async function runAgentDatabasePathWriteAdmission<T>(
       timing,
       (observed) => {
         observeBlockingWriter(pathname, observed);
-        // An active foreground writer must finish before cold discovery can settle.
-        // Borrow its retained identity rather than waiting behind that discovery.
         const reentrantIdentity =
           reentrant &&
           retained &&
-          !admission.queues.get(retained.identity.canonicalPath)?.holder?.worker &&
+          !currentHolder(retained.identity.canonicalPath)?.worker &&
           isActiveStoreWriter(
             admission.queues,
             retained.identity.canonicalPath,
@@ -410,7 +407,6 @@ async function runAgentDatabasePathWriteAdmission<T>(
           )
             ? retained.identity
             : undefined;
-        // A multi-store acquisition already owns invocation order for every captured path.
         const capturedIdentity = preparedIdentity ?? reentrantIdentity;
         return capturedIdentity
           ? reserve(retained?.identity ?? capturedIdentity, observed)
@@ -428,31 +424,33 @@ async function runAgentDatabasePathWriteAdmission<T>(
   }
 }
 
-/** Reserve a native write permit without admitting inherited foreground callbacks. */
 export async function runOpenClawAgentWorkerWrite<T>(
   options: OpenClawAgentDatabaseOptions,
   run: () => Promise<T>,
   timing?: AgentDatabaseWriteTiming,
   signal?: AbortSignal,
-  priority?: "background",
+  priority?: "background" | AgentBackgroundWriteBudget,
   caller?: WorkerReservationCaller,
   concurrentBoardReads?: "transcript-only",
 ): Promise<T> {
-  if (priority === "background") {
+  const budget = priority === "background" ? { deferredMs: 0 } : priority;
+  if (budget && budget.deferredMs < MAX_BACKGROUND_DEFERRAL_MS) {
     const storePath = await resolveDatabasePathKeyAsync(resolveOpenClawAgentSqlitePath(options));
-    const deadline = performance.now() + MAX_BACKGROUND_DEFERRAL_MS;
     let queue = admission.queues.get(storePath);
     while (queue?.drainPromise) {
-      const remaining = deadline - performance.now();
-      // A foreground owner can await this nested write before releasing its queue.
-      // Let the normal reservation below enforce reentrancy instead of waiting on itself.
+      const remaining = MAX_BACKGROUND_DEFERRAL_MS - budget.deferredMs;
       if (
         remaining <= 0 ||
-        (!queue.holder?.worker && isActiveStoreWriter(admission.queues, storePath))
+        (!currentHolder(storePath)?.worker && isActiveStoreWriter(admission.queues, storePath))
       ) {
         break;
       }
-      await waitForStoreWriterDrain(queue, Math.ceil(remaining), signal);
+      const waitingAt = performance.now();
+      try {
+        await waitForStoreWriterDrain(queue, Math.ceil(remaining), signal);
+      } finally {
+        budget.deferredMs += performance.now() - waitingAt;
+      }
       queue = admission.queues.get(storePath);
     }
   }
@@ -476,14 +474,11 @@ export async function runOpenClawAgentWorkerWrite<T>(
   );
 }
 
-/** Board authority remains exclusive with mutations, but not certified transcript appends. */
 export function runOpenClawAgentBoardReadAdmission<T>(
   options: OpenClawAgentDatabaseOptions,
   run: () => Promise<T>,
   snapshotOnly = false,
 ): Promise<T> {
-  // Display snapshots read committed rows; document and capability consumers
-  // retain the FIFO and check current grants at their own effect boundary.
   if (snapshotOnly) {
     return run();
   }
@@ -500,7 +495,7 @@ export function runOpenClawAgentBoardReadAdmission<T>(
             storePath: identity.canonicalPath,
             label: "agent database board read admission",
             keys: ["board"],
-            reentrant: !admission.queues.get(identity.canonicalPath)?.holder?.worker,
+            reentrant: !currentHolder(identity.canonicalPath)?.worker,
             fn: run,
           }),
         [],
@@ -512,7 +507,6 @@ export function runOpenClawAgentBoardReadAdmission<T>(
   );
 }
 
-/** Compose the existing foreground queues without inverting inherited acquisition order. */
 export async function runOpenClawAgentWriteAdmissions<T>(
   options: readonly (OpenClawAgentDatabaseOptions & { readIdentity?: DatabasePathIdentity })[],
   run: () => Promise<T> | T,
@@ -551,7 +545,6 @@ export async function runOpenClawAgentWriteAdmissions<T>(
         const identity = captured.get(pathname)!;
         return `${identity.key}:${identity.birthtime ?? ""}`;
       };
-      // Borrow the held queue's spelling when multiple locators name the same file.
       const representatives = new Map(
         inherited.map((pathname) => [physicalKey(pathname), pathname]),
       );
@@ -568,16 +561,13 @@ export async function runOpenClawAgentWriteAdmissions<T>(
       selected = physical;
     }
     const paths = [...selected.keys()].toSorted();
-    // A nested reader may share one foreground FIFO, never a reserved worker transaction.
     const conflicting = paths.find(
       (pathname) =>
-        inherited.includes(pathname) &&
-        (paths.length !== 1 || admission.queues.get(pathname)?.holder?.worker),
+        inherited.includes(pathname) && (paths.length !== 1 || currentHolder(pathname)?.worker),
     );
     if (conflicting !== undefined) {
-      const holder = admission.queues.get(conflicting)?.holder;
+      const holder = currentHolder(conflicting);
       const database = shortenHomePath(conflicting);
-      // Keep the refusing admission self-identifying even when the RPC drops its stack.
       const facts = {
         database: database.length > 160 ? `...${database.slice(-157)}` : database,
         operation: holder?.operation ?? "unknown",

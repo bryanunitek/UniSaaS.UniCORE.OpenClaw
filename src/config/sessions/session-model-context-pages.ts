@@ -5,6 +5,7 @@ import {
 } from "../../../packages/agent-core/src/harness/session/background-result-placement.js";
 import { registerNodeSqliteDisposeCallback } from "../../infra/kysely-sync-cache-state.js";
 import { createSqliteQueryCache } from "../../infra/kysely-sync.js";
+import { LruCache } from "../../infra/lru-cache.js";
 import { sqlPublicationAnchor, type EngineConnection } from "../../infra/sql-connection.js";
 import {
   readSqliteDatabaseScopedWriteToken,
@@ -25,7 +26,6 @@ import {
   selectSessionTranscriptTreePathNodes,
 } from "./transcript-tree.js";
 
-/** Rewrites invalidate only the navigation page containing the changed row. */
 export const MODEL_CONTEXT_PAGE_SIZE = 512;
 
 export function modelContextPageWriteScope(
@@ -42,13 +42,10 @@ export type ModelContextNavigationRow = {
   entry: ContextEntry;
   bytes: number;
   withoutCheckpointBytes: number;
-  /** Payload needs the JavaScript projection owner; cached with the row across warm reads. */
   exceptional?: true;
 };
 type NavigationPage = {
   token: string | undefined;
-  // One byte per discarded raw row records canonical membership and checkpoint omission.
-  // Rewrites can refresh exact prefix costs from their existing page receipt.
   membership?: Uint8Array;
   bytes: number;
 };
@@ -73,10 +70,12 @@ type NavigationSnapshot = {
   pairing: ReturnType<typeof createModelContextPairing>;
 };
 
+const MAX_NAVIGATION_SNAPSHOT_CACHE = 16;
+
 const navigationCache = createSqliteQueryCache((database) => {
-  const cache: { snapshot?: NavigationSnapshot } = {};
+  const cache = new LruCache<NavigationSnapshot>(MAX_NAVIGATION_SNAPSHOT_CACHE);
   registerNodeSqliteDisposeCallback(sqlPublicationAnchor(database), () => {
-    cache.snapshot = undefined;
+    cache.clear();
   });
   return cache;
 });
@@ -89,7 +88,7 @@ function rowBytes(row: ModelContextNavigationRow, omitCheckpoint: boolean): numb
   return omitCheckpoint ? row.withoutCheckpointBytes : row.bytes;
 }
 
-function rebuildEntries(snapshot: NavigationSnapshot): void {
+function rebuildEntries(snapshot: NavigationSnapshot, ordered: readonly ContextEntry[]): void {
   const entries = new Map(
     [...snapshot.requests, ...snapshot.pending].map(({ entry }) => [entry.seq, entry]),
   );
@@ -104,10 +103,16 @@ function rebuildEntries(snapshot: NavigationSnapshot): void {
   if (snapshot.thinking) {
     entries.set(snapshot.thinking.seq, snapshot.thinking);
   }
-  snapshot.entries = [...entries.values()].toSorted((a, b) => a.seq - b.seq);
+  snapshot.entries = [];
+  for (const entry of ordered) {
+    const retained = entries.get(entry.seq);
+    if (retained) {
+      snapshot.entries.push(retained);
+    }
+  }
 }
 
-function trimRequests(snapshot: NavigationSnapshot): void {
+function trimRequests(snapshot: NavigationSnapshot, ordered: readonly ContextEntry[]): void {
   const boundary = snapshot.requests.find(
     ({ entry }) => entry.type === "compaction" || entry.type === "reset",
   );
@@ -128,10 +133,9 @@ function trimRequests(snapshot: NavigationSnapshot): void {
   }
   snapshot.requests = boundary ? [boundary, ...candidates] : candidates;
   snapshot.pairing.retain(messages(snapshot.requests));
-  rebuildEntries(snapshot);
+  rebuildEntries(snapshot, ordered);
 }
 
-/** A normal append continues the known cursor; other topology is canonically reseeded. */
 function appendRows(snapshot: NavigationSnapshot, rows: ModelContextNavigationRow[]): boolean {
   if (rows.length === 0) {
     return true;
@@ -197,11 +201,10 @@ function appendRows(snapshot: NavigationSnapshot, rows: ModelContextNavigationRo
   }
   snapshot.leafId = leafId;
   snapshot.appendParentId = appendParentId;
-  trimRequests(snapshot);
+  trimRequests(snapshot, [...snapshot.entries, ...entries]);
   return true;
 }
 
-/** Retain only a selectable suffix; prefix membership and costs advance with committed deltas. */
 export function readModelContextNavigationPages(params: {
   database: EngineConnection;
   sessionId: string;
@@ -220,15 +223,13 @@ export function readModelContextNavigationPages(params: {
 }) {
   const { database, sessionId, version, through, anchorId, maxEvents, readRows } = params;
   const cache = navigationCache(database);
+  const existing = cache.peek(sessionId);
   const cacheable =
     version.generation !== null &&
     maxEvents !== undefined &&
     !hasUncommittedSqliteWrites(database) &&
-    // A historical read must not evict the current branch's warmed prefix facts.
-    (anchorId === undefined ||
-      cache.snapshot?.sessionId !== sessionId ||
-      cache.snapshot.anchorId !== undefined);
-  let snapshot = cacheable ? cache.snapshot : undefined;
+    (anchorId === undefined || existing === undefined || existing.anchorId !== undefined);
+  let snapshot = cacheable ? existing : undefined;
   if (
     snapshot?.sessionId !== sessionId ||
     snapshot.version.generation !== version.generation ||
@@ -263,8 +264,6 @@ export function readModelContextNavigationPages(params: {
         refresh.push({ after, through: end });
       }
     };
-    // Only pages containing rows need rewrite receipts. Appends can jump across
-    // arbitrarily large sequence gaps, so discover their pages from the new rows.
     for (const [pageIndex, page] of snapshot.pages) {
       const token = readPageToken(pageIndex);
       if (page.token !== token || (token === undefined && !unchanged)) {
@@ -308,6 +307,7 @@ export function readModelContextNavigationPages(params: {
     if (appendRows(snapshot, appended)) {
       snapshot.version = { ...version };
       snapshot.through = through;
+      cache.set(sessionId, snapshot);
       return {
         rows: snapshot.rows,
         entries: snapshot.entries,
@@ -334,11 +334,9 @@ export function readModelContextNavigationPages(params: {
   if (compacted) {
     entries = compacted.entries;
     leafId = entries.at(-1)?.id ?? null;
-    // An off-path append parent takes the existing canonical reseed path.
     appendParentId = leafId;
     anchorFound = true;
   } else {
-    // Branch/reset/compaction or prompt restarts need canonical ancestry once.
     const tree = scanSessionTranscriptTree(Array.from(rows.values(), (row) => row.entry));
     const branch = selectSessionTranscriptTreePathNodes(tree, anchorId ?? tree.leafId).map(
       ({ entry, parentId }) => {
@@ -356,8 +354,6 @@ export function readModelContextNavigationPages(params: {
     for (const seq of compacted?.observedSeqs ?? rows.keys()) {
       rememberPage(pages, seq);
     }
-    // Reuse the existing snapshot only with receipts for the entire certified prefix.
-    // Unhosted readers without receipts keep the bounded cold path on later calls.
     if (compacted && [...pages.values()].some((page) => page.token === undefined)) {
       return { rows, entries, anchorFound, prepared: undefined };
     }
@@ -391,8 +387,8 @@ export function readModelContextNavigationPages(params: {
       thinking: entries.findLast((entry) => entry.type === "thinking_level_change"),
       pairing: createModelContextPairing(messages(requests), messages(requests.slice(-maxEvents))),
     };
-    trimRequests(snapshot);
-    cache.snapshot = snapshot;
+    trimRequests(snapshot, entries);
+    cache.set(sessionId, snapshot);
   }
   return { rows, entries, anchorFound, prepared: undefined };
 }

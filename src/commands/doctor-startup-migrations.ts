@@ -17,14 +17,13 @@ export type DoctorStartupMigration = {
   apply: () => Promise<DoctorStartupMigrationResult>;
 };
 
-/** Prepare the existing Doctor data owners; the caller owns backup and rollback. */
 export async function planDoctorStartupMigrations(params: {
   cfg: OpenClawConfig;
   env: NodeJS.ProcessEnv;
 }): Promise<readonly DoctorStartupMigration[]> {
   const { cfg, env } = params;
   if (resolveStateDir(env) !== resolveStateDir(process.env)) {
-    return ["cron-payloads"].map((id): DoctorStartupMigration => ({
+    return ["cron-payloads", "session-legacy-worker-prompts"].map((id): DoctorStartupMigration => ({
       id,
       pending: "undecidable",
       databasePaths: [],
@@ -47,6 +46,16 @@ export async function planDoctorStartupMigrations(params: {
         (await hasLegacyCronStoreRepairWork({ cfg, state, recoverQuarantinedScheduleJobs: true }))
       ? "work"
       : "none";
+  const workerPrompts = await import("./doctor-session-legacy-worker-prompts.js")
+    .then(({ planLegacyWorkerPrompts }) => planLegacyWorkerPrompts(params))
+    .catch((error: unknown): DoctorStartupMigration => ({
+      id: "session-legacy-worker-prompts",
+      pending: "work",
+      databasePaths: [],
+      apply: async () => {
+        throw error;
+      },
+    }));
   return [
     {
       id: "cron-payloads",
@@ -74,5 +83,6 @@ export async function planDoctorStartupMigrations(params: {
           : { changes: [], warnings: [] };
       },
     },
+    workerPrompts,
   ];
 }

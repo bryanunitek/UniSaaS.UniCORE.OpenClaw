@@ -178,7 +178,6 @@ test("preserves selected Telegram forum quote after a queued Claude CLI turn", a
             }),
           );
           try {
-            // Gateway readiness precedes channel polling and the first cold CLI launch.
             await expect
               .poll(() => api.updates.pendingPolls.size, { timeout: 30_000 })
               .toBeGreaterThan(0);

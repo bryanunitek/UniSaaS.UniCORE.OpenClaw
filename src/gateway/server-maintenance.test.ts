@@ -1,7 +1,8 @@
-// Gateway maintenance tests cover periodic cleanup for media, dedupe records,
-// stale chat buffers, expired runs, health summaries, and timer disposal.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../test/helpers/promise.js";
+import { SqliteSessionMutationConflictError } from "../config/sessions/session-mutation-conflict-error.js";
+import * as subagentArchive from "../config/sessions/session-subagent-archive.js";
+import * as sessionTargets from "../config/sessions/targets-runtime.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   isGatewayWorkAdmissionClosed,
@@ -81,7 +82,6 @@ function createMaintenanceTimerDeps(
 type MaintenanceTimerDeps = ReturnType<typeof createMaintenanceTimerDeps>;
 
 async function createThawScenario() {
-  // Thaw timing assertions exclude unrelated root work and admission waiters.
   vi.spyOn(worktreeMaintenance, "startWorktreeMaintenance").mockReturnValue({
     request: vi.fn(),
     notifyArchive: vi.fn(),
@@ -196,6 +196,107 @@ describe("startGatewayMaintenanceTimers", () => {
     cleanupManagedOutgoingMediaRecordsMock.mockReset().mockResolvedValue(undefined);
   });
 
+  function startArchiveSweep() {
+    const clock = createGatewaySchedulerClock();
+    const stores = [
+      { agentId: "first", storePath: "first.sqlite" },
+      { agentId: "second", storePath: "second.sqlite" },
+    ];
+    vi.spyOn(sessionTargets, "resolveAllAgentSessionStoreTargetsAsync").mockResolvedValue(stores);
+    const page = { archived: 0, unresolved: 0, samples: [] };
+    const reconcile = vi
+      .spyOn(subagentArchive, "reconcileSubagentArchivePage")
+      .mockResolvedValue(page);
+    const deps = createMaintenanceTimerDeps();
+    const timers = startGatewayMaintenanceTimers({
+      ...deps,
+      isNixMode: true,
+      scheduler: createTestGatewayScheduler(clock.clock),
+    });
+    return {
+      page,
+      reconcile,
+      errors: deps.logHealth.error,
+      tick: () => clock.advanceBy(1_000),
+      visits: () =>
+        reconcile.mock.calls.map(([{ store, afterSessionKey }]) => [
+          store.agentId,
+          afterSessionKey,
+        ]),
+      stop: () => stopMaintenanceTimers(timers),
+    };
+  }
+
+  it("rechecks the same archive page on the next tick after a preservation change", async () => {
+    const sweep = startArchiveSweep();
+    try {
+      sweep.reconcile
+        .mockResolvedValueOnce({ ...sweep.page, nextSessionKey: "a" })
+        .mockRejectedValueOnce(
+          new SqliteSessionMutationConflictError("personal session pins changed"),
+        )
+        .mockResolvedValueOnce({ ...sweep.page, nextSessionKey: "b" })
+        .mockRejectedValueOnce(
+          new SqliteSessionMutationConflictError("unfinished GitHub publications changed"),
+        );
+      await sweep.tick();
+      await sweep.tick();
+      expect(sweep.visits()).toEqual([
+        ["first", undefined],
+        ["first", "a"],
+      ]);
+      for (let i = 0; i < 4; i++) {
+        await sweep.tick();
+      }
+      expect(sweep.visits().slice(2)).toEqual([
+        ["first", "a"],
+        ["first", "b"],
+        ["first", "b"],
+        ["second", undefined],
+      ]);
+      expect(sweep.errors).not.toHaveBeenCalled();
+    } finally {
+      await sweep.stop();
+    }
+  });
+
+  it.each([
+    {
+      failure: "repeated conflict",
+      error: new SqliteSessionMutationConflictError("personal session pins changed"),
+      attempts: 2,
+    },
+    {
+      failure: "unrelated conflict",
+      error: new SqliteSessionMutationConflictError("session maintenance"),
+      attempts: 1,
+    },
+    {
+      failure: "matching message only",
+      error: new Error("Session state changed while preparing personal session pins changed"),
+      attempts: 1,
+    },
+  ])("defers the failing archive store on $failure", async ({ error, attempts }) => {
+    const sweep = startArchiveSweep();
+    try {
+      for (let i = 0; i < attempts; i++) {
+        sweep.reconcile.mockRejectedValueOnce(error);
+      }
+      for (let i = 0; i <= attempts; i++) {
+        await sweep.tick();
+      }
+      expect(sweep.visits()).toEqual([
+        ...Array.from({ length: attempts }, () => ["first", undefined]),
+        ["second", undefined],
+      ]);
+      expect(sweep.errors).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("Subagent archive maintenance deferred a store"),
+      );
+    } finally {
+      await sweep.stop();
+    }
+  });
+
   it.each(["deferred", "same-clock", "health-first"] as const)(
     "preserves another owner's replacement during %s thaw recovery",
     async (order) => {
@@ -246,7 +347,6 @@ describe("startGatewayMaintenanceTimers", () => {
         }
         expect(harness.stops).toEqual(["first"]);
         expect(harness.starts).toEqual(["first", "second", "first"]);
-        // Settle the startup cleanup queued by the first wake before testing idle recovery.
         await harness.advance(0);
         harness.state.busy = false;
         await harness.advance(TICK_INTERVAL_MS);

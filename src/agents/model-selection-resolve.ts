@@ -1,11 +1,3 @@
-/**
- * Model selection resolution facade.
- *
- * This module resolves configured fallbacks and explicit model selections.
- */
-import { resolveAgentModelFallbackValues } from "../config/model-input.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { resolveAgentModelFallbacksOverride } from "./agent-scope.js";
 import { type ModelRef, normalizeProviderId } from "./model-ref-shared.js";
 import {
   buildModelAliasIndex,
@@ -23,7 +15,6 @@ export {
   resolveModelRefFromString,
 } from "./model-selection-shared.js";
 
-/** Resolves legacy provider/model pairs whose model field may still contain an alias. */
 export function resolveModelAliasFromPair(
   params: Omit<Parameters<typeof resolveModelRefFromString>[0], "raw"> & {
     provider: string;
@@ -50,21 +41,8 @@ export function resolveModelAliasFromPair(
     : null;
 }
 
-/** Resolve agent-owned fallback overrides without loading the full selection facade. */
-export function resolveConfiguredModelFallbacks(params: {
-  cfg: OpenClawConfig;
-  agentId?: string;
-}): string[] {
-  if (params.agentId) {
-    const override = resolveAgentModelFallbacksOverride(params.cfg, params.agentId);
-    if (override !== undefined) {
-      return override;
-    }
-  }
-  return resolveAgentModelFallbackValues(params.cfg.agents?.defaults?.model);
-}
+export { resolveConfiguredModelFallbacks } from "./model-selection-config.js";
 
-/** Resolves a raw model string into an allowed model ref or an explanatory error. */
 export function resolveAllowedModelRefCore(
   params: Omit<Parameters<typeof getModelRefStatus>[0], "ref"> & { raw: string },
 ): ReturnType<typeof resolveAllowedModelRefFromAliasIndex> {

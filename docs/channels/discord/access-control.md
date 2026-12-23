@@ -135,6 +135,17 @@ Who may reach the bot, which guild channels it answers in, and which Discord act
     - if a guild has `channels` configured, non-listed channels are denied
     - if a guild has no `channels` block, all channels in that allowlisted guild are allowed
 
+    To replace a server-name key, copy the intended server's numeric ID from Discord
+    and run `openclaw doctor --fix` in a terminal. Enter the ID when Doctor shows
+    the rule's config path. Doctor moves the entire rule, including channel, role,
+    user, and tool restrictions. If the ID already has a rule in that scope,
+    review both entries and resolve the conflict in your config.
+
+    Doctor warns about ambiguous server names without changing your saved rules.
+    Use numeric IDs in both `channels.discord.guilds` and
+    `channels.discord.accounts.<account>.guilds`. For read-only deployments,
+    update the deployment source and redeploy.
+
     Example:
 
 ```json5
@@ -244,9 +255,9 @@ Channel entries override guild-level values, so a channel entry with `users: ["*
 
 Channel ID entries win; name or slug keys resolved at startup or on a policy reload bind tool and mention policies to that channel ID, so a thread or renamed channel with the same name does not inherit them. Unresolved name keys still match by name, so use channel IDs for entries that grant extra tools.
 
-When a thread or forum post matches a parent channel entry, that entry's configured tool policy, including sender overrides, carries into the agent. An explicit thread ID entry takes precedence over the parent.
+When a thread or forum post matches a parent channel entry, that entry's configured tool policy, including sender overrides, carries into the agent. An explicit thread ID entry takes precedence over the parent. With `autoThread`, the message that opens the thread also keeps the tool policy of the channel it was posted in.
 
-Resolved guild-name entries also keep their tool policies bound to the guild ID. An explicit guild ID entry takes precedence over a resolved name, and each account replaces its bindings on policy reload.
+Guild names must resolve to a single server at policy load. If lookup fails or multiple servers match, the name grants no access. When several servers match, their channels are disabled in memory instead of inheriting wildcard access. Explicit numeric rules still win. Resolved guild-name entries also keep their tool policies bound to the guild ID. An explicit guild ID entry takes precedence over a resolved name, and each account replaces its bindings on policy reload.
 
 ### Applying access-policy changes
 

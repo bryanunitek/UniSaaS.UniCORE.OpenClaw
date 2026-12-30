@@ -42,12 +42,12 @@ import type {
 import {
   buildSyntheticContext,
   buildSyntheticTextMessage,
+  resolveTelegramCallbackMessageStamp,
 } from "./bot-handlers.message-context.js";
 import type { RegisterTelegramHandlerParams } from "./bot-handlers.types.js";
 import {
   isTelegramSpooledReplayUpdate,
   recordTelegramMessageProcessingResult,
-  resolveTelegramUpdateReceivedAtSeconds,
 } from "./bot-processing-outcome.js";
 import {
   resolveTelegramForumFlag,
@@ -553,7 +553,7 @@ export function createTelegramCallbackRouter({
             cfg: runtimeCfg,
             agentId: sessionState.agentId,
           });
-          const isDefaultSelection =
+          const matchesAgentDefault =
             selection.provider === resolvedDefault?.provider &&
             selection.model === resolvedDefault?.model;
           const persistedSessionEntry = sessionState.sessionEntry;
@@ -591,8 +591,8 @@ export function createTelegramCallbackRouter({
               request: {
                 provider: selection.provider,
                 model: selection.model,
-                isDefault: isDefaultSelection,
-                runtime: isDefaultSelection ? { kind: "clear" } : { kind: "unchanged" },
+                isDefault: matchesAgentDefault,
+                runtime: matchesAgentDefault ? { kind: "clear" } : { kind: "unchanged" },
               },
               markLiveSwitchPending: true,
             }),
@@ -601,6 +601,7 @@ export function createTelegramCallbackRouter({
             await showModelReply(`❌ ${applied.message}`, []);
             return;
           }
+          const isDefaultSelection = sessionEntry.modelOverrideSource === "default";
           const defaultAuthProfileNotice =
             isDefaultSelection && previousAuthProfileId
               ? sessionStore[sessionState.sessionKey]?.authProfileOverride?.trim() ===
@@ -634,11 +635,17 @@ export function createTelegramCallbackRouter({
       if (callbackDataOnMessage) {
         await clearRoutedCallbackButtons();
       }
+      const stamp = resolveTelegramCallbackMessageStamp({
+        callbackId: callback.id,
+        text: callbackCommandText,
+        update: ctx.update,
+        botUsername: ctx.me?.username,
+      });
       const syntheticMessage = buildSyntheticTextMessage({
         base: withResolvedTelegramForumFlag(callbackMessage, isForum),
         from: callback.from,
         text: callbackCommandText,
-        date: resolveTelegramUpdateReceivedAtSeconds(ctx.update),
+        date: stamp.date,
       });
       const syntheticCtx = buildSyntheticContext(ctx, syntheticMessage);
       const released =
@@ -656,7 +663,7 @@ export function createTelegramCallbackRouter({
           threadSpec,
           ...(nativeCallbackCommand ? { commandSource: "native" as const } : {}),
           forceWasMentioned: true,
-          messageIdOverride: callback.id,
+          messageIdOverride: stamp.messageId,
           channelIngressResolvers: [senderIngress],
         },
       });

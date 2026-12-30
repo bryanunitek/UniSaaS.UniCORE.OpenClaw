@@ -30,7 +30,6 @@ import {
   resolveWindowsCommandShim,
 } from "../../windows-command.js";
 import { createOutputRelay } from "../service-child-output-relay.js";
-import { createServiceChildRelayAdapter } from "../service-child-relay-host.js";
 import type {
   AwaitedStdoutConsumer,
   ChildStdinMode,
@@ -89,10 +88,11 @@ function resolveChildInvocation(params: {
   };
 }
 
-type ChildAdapter = SpawnProcessAdapter<NodeJS.Signals | null> &
-  Required<Pick<SpawnProcessAdapter<NodeJS.Signals | null>, "onExit" | "onError">>;
+export type ChildAdapter = SpawnProcessAdapter<NodeJS.Signals | null> &
+  Required<Pick<SpawnProcessAdapter<NodeJS.Signals | null>, "onExit" | "onError">> & {
+    readonly jobKillOnClose?: true;
+  };
 type WorkerChildAdapter = ChildAdapter & {
-  readonly jobKillOnClose?: true;
   closeStartGate?: () => void;
   openStartGate?: () => Promise<void>;
 };
@@ -135,6 +135,7 @@ export async function createChildAdapter(
   params: ChildAdapterInput,
 ): Promise<ProcessAdapterStartup<WorkerChildAdapter>> {
   if (params.anchoredShellCommand !== undefined) {
+    const { createServiceChildRelayAdapter } = await import("../service-child-relay-host.js");
     return await createServiceChildRelayAdapter({
       executionIntent: params.executionIntent,
       executionScopeKey: params.executionScopeKey,
@@ -197,6 +198,7 @@ export async function createChildAdapter(
         preparedSpawn.wrapped &&
         (!getSpawnBroker() || params.secretInput || stdinMode === "overlapped")))
   ) {
+    const { createServiceChildRelayAdapter } = await import("../service-child-relay-host.js");
     return await createServiceChildRelayAdapter({
       executionIntent: params.executionIntent,
       executionScopeKey: params.executionScopeKey,

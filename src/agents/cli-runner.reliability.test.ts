@@ -60,6 +60,7 @@ import {
   supervisorSpawnMock,
 } from "./cli-runner.test-support.js";
 import { registerCliWatchdogNoticeTests } from "./cli-runner.watchdog.cases.js";
+import { createCliLiveSessionCapability } from "./cli-runner/cli-live-session-registry.js";
 import { createSteeredCliMessageInjection } from "./cli-runner/execute-plugin.steered-transcript.js";
 import { executePreparedCliRun as executePreparedCliRunCore } from "./cli-runner/execute.js";
 import {
@@ -523,6 +524,19 @@ describe("runCliAgent reliability", () => {
       sessionId: "old-claude-session",
     });
     expect(supervisorSpawnMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("withholds prepared context when resuming a different CLI session", async () => {
+    const context = checkpointContext({ cliSessionId: "prepared-session" });
+    context.resumeContext = "Notice for the prepared session";
+    supervisorSpawnMock.mockResolvedValueOnce(makeManagedRun({ stdout: "done" }));
+
+    await executePreparedCliRun(context, "other-session");
+
+    const request = supervisorSpawnMock.mock.calls[0]?.[0];
+    assert(request?.mode === "child");
+    expect(request.argv).toContain("other-session");
+    expect(request.argv.join("\n")).not.toContain(context.resumeContext);
   });
 
   it("keeps the scheduler notice when a no-output timeout retries from the saved checkpoint", async ({
@@ -1685,6 +1699,80 @@ describe("runCliAgent reliability", () => {
 
     expect(supervisorSpawnMock).not.toHaveBeenCalled();
     expect(onUserMessagePersisted).not.toHaveBeenCalled();
+  });
+
+  it("waits for a Claude slot before prompt hooks see a command result", async ({
+    onTestFinished,
+  }) => {
+    for (let index = 0; index < 16; index += 1) {
+      const capability = createCliLiveSessionCapability({
+        context: makeClaudePreparedContext({ sessionKey: `agent:main:busy-${index}` }),
+        argv: ["claude", "-p"],
+        env: {},
+        beginCapture: () => {},
+        abortSignal: new AbortController().signal,
+      });
+      const handle: CliBackendLiveSessionHandle = {
+        generation: `busy-${index}`,
+        fingerprint: capability.fingerprint,
+        isIdle: () => false,
+        close: () => capability.remove(handle),
+        waitForExit: async () => {},
+      };
+      capability.register(handle);
+      onTestFinished(() => handle.close("restart"));
+    }
+    const runBeforeAgentRun = blockBeforeAgentRun();
+    setHookRunnerForTest({
+      hasHooks: (hookName: string) => hookName === "before_agent_run",
+      runBeforeAgentRun,
+    });
+    const execute = vi.fn<CliBackendExecuteV2>();
+    const { admission, context } = await usePluginLiveBackend(makeClaudePreparedContext(), execute);
+    onTestFinished(admission.close);
+
+    await expect(
+      runPreparedCliAgentCore(
+        withParams(context, {
+          execCompletion: true,
+          inputProvenance: { kind: "internal_system", sourceTool: "exec" },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "cli_live_session_limit" });
+    expect(runBeforeAgentRun).not.toHaveBeenCalled();
+
+    const blocked = await runPreparedCliAgentCore(
+      withParams(context, { inputProvenance: { kind: "internal_system", sourceTool: "exec" } }),
+    );
+    expect(blocked.meta.livenessState).toBe("blocked");
+    expect(runBeforeAgentRun).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["anthropic", 0],
+    ["replacement-plugin", 1],
+  ])("records a failed %s handoff as started %i times", async (pluginId, started) => {
+    const { admission, context } = await usePluginLiveBackend(
+      makeClaudePreparedContext(),
+      async function* () {
+        yield* [];
+        throw new Error("transport preparation failed");
+      },
+    );
+    context.backendResolved.pluginId = pluginId;
+    const onExecutionPhase = vi.fn();
+    context.params.onExecutionPhase = onExecutionPhase;
+    try {
+      await expect(executePreparedCliRunCore(context)).rejects.toThrow(
+        "transport preparation failed",
+      );
+    } finally {
+      admission.close();
+    }
+    expect(
+      onExecutionPhase.mock.calls.filter(([info]) => info.phase === "process_spawned"),
+    ).toHaveLength(started);
   });
 
   it("blocks CLI runs before llm_input and model execution when before_agent_run blocks", async () => {

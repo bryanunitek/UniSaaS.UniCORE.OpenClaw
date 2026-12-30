@@ -2,17 +2,23 @@ import path from "node:path";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { isGatewayProtocolResponseError } from "../../packages/gateway-client/src/protocol-request.js";
 import { settleOwedServiceDefinition } from "../cli/update-cli/update-command-owed.js";
+import { resolveIsNixMode } from "../config/paths.js";
 import { wakeUpdateRunWatcher } from "../gateway/update-run-watcher.js";
-import { formatErrorMessage } from "../infra/errors.js";
 import { servingGitReleaseSlot } from "../infra/git-release-paths.js";
 import { resolveOpenClawPackageRoot } from "../infra/openclaw-root.js";
 import type { UpdateRunStepInput } from "../infra/update-run-mutation.types.js";
 import { createPluginMaintenanceRetry } from "../infra/update-run-notice.js";
-import { getUpdateRunAsync, getUpdateRunStatusAsync } from "../infra/update-run-reader.js";
+import { owesPluginConvergence, UPDATE_OWED_STEP_HISTORY } from "../infra/update-run-owed-step.js";
+import { getUpdateRunAsync, listUpdateRunsAsync } from "../infra/update-run-reader.js";
 import { settleTrialHistory } from "../infra/update-run-trial.js";
-import { finishUpdateRunAsync, recordUpdateRunStepAsync } from "../infra/update-run-write.async.js";
+import {
+  finishUpdateRunAsync,
+  recordUpdateRunStepAsync,
+  reportReleaseCleanup,
+} from "../infra/update-run-write.async.js";
 import { redactSensitiveText } from "../logging/redact.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { listFailedPluginIds } from "../plugins/runtime.js";
 import { withCommandProcessScope } from "../process/exec-spawn.js";
 import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
 import { resolveRuntimeServiceBuildId, VERSION } from "../version.js";
@@ -30,20 +36,19 @@ import {
 
 const log = createSubsystemLogger("gateway/update-run");
 
-const maintenanceDetail = (detail: string | undefined, messages: readonly string[]) =>
-  redactSensitiveText([detail, ...messages].filter(Boolean).join("\n"), { mode: "tools" });
-
-const activeTrial = (trial: Trial | null) =>
-  ["pending", "trial", "restoring"].includes(trial?.phase ?? "");
-
 export function schedulePluginMaintenance(observer: { pluginMaintenanceRunning?: boolean }): void {
+  if (resolveIsNixMode()) {
+    return;
+  }
   wakeUpdateRunWatcher(undefined, async () => {
-    if (activeTrial(await readTrial()) || observer.pluginMaintenanceRunning) {
+    const phase = (await readTrial(resolvePrefix()))?.phase ?? "";
+    if (observer.pluginMaintenanceRunning || ["pending", "trial", "restoring"].includes(phase)) {
       return;
     }
     observer.pluginMaintenanceRunning = true;
     await withCommandProcessScope(async () => {
       let pluginIds: string[] = [];
+      let action: "update" | "reload" | "load" = "update";
       let step: UpdateRunStepInput | undefined;
       try {
         const [
@@ -84,11 +89,10 @@ export function schedulePluginMaintenance(observer: { pluginMaintenanceRunning?:
           timeoutMs: 10 * 60_000,
         });
         step = result.step;
-        // A Gateway that just booted serves every installed plugin; reload targets must confirm.
-        step.settlePluginConvergence = pluginConvergenceSettled(result.plugins);
         const targets = result.plugins?.reloadTargets ?? [];
         pluginIds = targets.map((target) => target.pluginId);
         if (targets.length > 0) {
+          action = "reload";
           if (!reload) {
             throw new Error("The serving Gateway was not found for plugin reload");
           }
@@ -109,38 +113,54 @@ export function schedulePluginMaintenance(observer: { pluginMaintenanceRunning?:
               application.warnings?.join("\n") || "Gateway restart required to load edited code.",
             );
           }
-          step.settlePluginConvergence &&= pluginIds.every((id) =>
-            application.pluginIds.includes(id),
+          pluginIds = pluginIds.filter((id) => !application.pluginIds.includes(id));
+          step.detail = redactSensitiveText(
+            [step.detail, ...(application.warnings ?? [])].filter(Boolean).join("\n"),
+            { mode: "tools" },
           );
-          if (application.warnings?.length) {
-            step.detail = maintenanceDetail(step.detail, application.warnings);
-          }
         }
+        step.settlePluginConvergence =
+          step.status === "completed" &&
+          pluginIds.length === 0 &&
+          pluginConvergenceSettled(result.plugins);
         getAsyncWorkSignal()?.throwIfAborted();
+        if (step.settlePluginConvergence && listFailedPluginIds().length > 0) {
+          action = "load";
+          pluginIds = listFailedPluginIds();
+          throw new Error(`Plugins not loaded: ${pluginIds.join(", ")}.`);
+        }
         step.endedAtMs = Date.now();
       } catch (error) {
         if (getAsyncWorkSignal()?.aborted) {
           return;
         }
-        const action = pluginIds.length ? "reload" : "update";
-        const { fact } = createPluginMaintenanceRetry(action, pluginIds);
         step = {
           ...step,
           step: "plugins",
           status: "failed",
           endedAtMs: Date.now(),
-          failureFacts: [fact],
-          detail: maintenanceDetail(step?.detail, [String(error)]),
+          failureFacts: [createPluginMaintenanceRetry(action, pluginIds).fact],
+          detail: redactSensitiveText([step?.detail, String(error)].filter(Boolean).join("\n"), {
+            mode: "tools",
+          }),
         };
       }
-      const { lastRun } = await getUpdateRunStatusAsync();
+      const runs = await listUpdateRunsAsync({ limit: UPDATE_OWED_STEP_HISTORY });
+      const lastRun = runs.find((run) => run.after?.version === VERSION);
       const pluginStep = lastRun?.steps.find((entry) => entry.step === "plugins");
       if (
-        lastRun?.after?.version === VERSION &&
-        (!pluginStep || pluginStep.status === "pending" || pluginStep.status === "in_progress") &&
+        lastRun?.after &&
+        ([undefined, "pending", "in_progress"].includes(pluginStep?.status) ||
+          (pluginStep?.status === "failed" &&
+            (step.settlePluginConvergence ||
+              (step.status === "failed" && !owesPluginConvergence(lastRun))))) &&
         (!lastRun.after.buildId || lastRun.after.buildId === resolveRuntimeServiceBuildId())
       ) {
-        await recordUpdateRunStepAsync(lastRun.runId, step);
+        await recordUpdateRunStepAsync(lastRun.runId, {
+          failureFacts: [],
+          ...step,
+          detail: step.detail || undefined,
+        });
         wakeUpdateRunWatcher(lastRun.runId);
       } else if (step.detail || step.failureFacts) {
         log.warn([step.detail, step.failureFacts?.[0]?.message].filter(Boolean).join("\n"));
@@ -160,30 +180,17 @@ async function attachInstallerGitWrapper(previous: string, prefix: string): Prom
     if (error) {
       log.warn(error);
     }
-  } catch (e) {
-    log.warn(`Could not attach the installer Git wrapper to the release launcher: ${String(e)}`);
-  }
-}
-
-async function cleanUpReleases(prefix: string, runId: string | undefined): Promise<void> {
-  const { warnings } = await collectReleases(prefix).catch((error: unknown) => ({
-    warnings: [`Release collection failed: ${formatErrorMessage(error)}`],
-  }));
-  warnings.forEach((warning) => log.warn(warning));
-  if (warnings.length && runId) {
-    await recordUpdateRunStepAsync(runId, {
-      step: "warning:release-cleanup",
-      status: "completed",
-      detail:
-        "OpenClaw couldn’t remove an old version. If this happens again, stop and start every Gateway that uses this installation when it’s idle.",
-    }).catch((error: unknown) =>
-      log.warn(`Could not record cleanup warning: ${formatErrorMessage(error)}`),
+  } catch (error) {
+    log.warn(
+      `Could not attach the installer Git wrapper to the release launcher: ${String(error)}`,
     );
   }
 }
 
 async function settleRunFromTrial(trial: Trial | null, prefix = resolvePrefix()): Promise<void> {
-  void cleanUpReleases(prefix, trial?.outcome ? trial.runId : undefined);
+  void collectReleases(prefix)
+    .catch((e: unknown) => ({ warnings: [`Release collection failed: ${String(e)}`] }))
+    .then(({ warnings }) => reportReleaseCleanup(warnings, trial?.outcome && trial.runId));
   const run = trial?.outcome && trial.runId ? await getUpdateRunAsync(trial.runId) : undefined;
   if (
     trial?.outcome &&
@@ -207,6 +214,18 @@ async function settleRunFromTrial(trial: Trial | null, prefix = resolvePrefix())
       await writeTrial(trial, prefix);
     }
     await retireDeadUpdateLock(await readUpdateLock(prefix), prefix);
+    const notLoaded = listFailedPluginIds();
+    const { fact } = createPluginMaintenanceRetry("load", notLoaded);
+    const failedEarlier = run.steps.some((s) => s.step === "plugins" && s.status === "failed");
+    if (trial.outcome.status === "succeeded" && notLoaded.length > 0 && !failedEarlier) {
+      await recordUpdateRunStepAsync(trial.runId, {
+        step: "plugins",
+        status: "failed",
+        loadWarningOnly: true,
+        failureFacts: [fact],
+        detail: `Plugins not loaded: ${notLoaded.join(", ")}.`,
+      }).catch((e: unknown) => log.warn(`${notLoaded.join(", ")}: ${fact.message} ${String(e)}`));
+    }
     const finished = await settleTrialHistory(trial, {
       runningVersion: VERSION,
       ...(buildId ? { runningBuildId: buildId } : {}),
@@ -219,14 +238,9 @@ async function settleRunFromTrial(trial: Trial | null, prefix = resolvePrefix())
       return;
     }
     wakeUpdateRunWatcher(trial.runId);
-    if (finished.steps.some((step) => step.step === "notice:ack" && step.status === "completed")) {
-      const { createUpdateRunNotifier } = await import("../gateway/update-run-notice.runtime.js");
-      const notify = await createUpdateRunNotifier(finished);
-      await notify(finished, "finished");
-    }
     return;
   }
-  if (activeTrial(trial)) {
+  if (trial && ["pending", "trial", "restoring"].includes(trial.phase)) {
     return;
   }
   const lock = await readUpdateLock(prefix);
@@ -244,10 +258,10 @@ export async function observeLegacyTrialReadiness(
   const { captureLegacyTrial, disarmLegacyTrial, recoverLegacyTrialRun } =
     await import("./legacy-trial.js");
   const trial = captured ?? (await captureLegacyTrial(runningRoot, buildId));
-  if (!trial) {
+  if (!trial || !runningRoot) {
     return undefined;
   }
-  const receipt = await disarmLegacyTrial(runningRoot, buildId, trial);
+  const receipt = await disarmLegacyTrial(runningRoot, trial);
   if (receipt) {
     const prefix = resolvePrefix();
     await attachInstallerGitWrapper(

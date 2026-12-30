@@ -30,6 +30,7 @@ import {
 import { commitReplySessionInitialization } from "../../config/sessions/session-accessor.js";
 import { buildNewSessionCreationFields } from "../../config/sessions/session-diff-baseline-capture.js";
 import { sessionEntryForkedFromParent } from "../../config/sessions/session-entry-lineage.js";
+import { SESSION_RUN_USAGE_CLEAR_PATCH } from "../../config/sessions/session-entry-projection.js";
 import { readSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
 import { selectSessionModelOverride } from "../../config/sessions/session-entry-selection.js";
 import { normalizeStoreSessionKey } from "../../config/sessions/store-entry.js";
@@ -76,8 +77,10 @@ import {
   MODEL_SELECTION_LOCKED_RESET_MESSAGE,
   ModelSelectionLockedError,
 } from "../../sessions/model-overrides.js";
-import { getSessionControllerOperation } from "../../sessions/session-controller.js";
-import { captureSessionTarget } from "../../sessions/session-controller.lifecycle.js";
+import {
+  captureSessionTarget,
+  shouldDeferImplicitReset,
+} from "../../sessions/session-controller.lifecycle.js";
 import { recordSessionCreated } from "../../sessions/session-created.js";
 import { recordAcceptedSessionParticipantInput } from "../../sessions/session-participant-input-recording.js";
 import { prepareChannelParticipantObservation } from "../../sessions/session-participant-input.js";
@@ -498,19 +501,14 @@ async function initSessionStateAttemptLocked(
       canReuseExistingEntry) ||
       (entryFreshness?.fresh ?? false)) &&
       !terminalMainTranscriptNewerThanRegistry);
-  const activeReplyOperation = getSessionControllerOperation(
-    sessionKey,
+  const deferImplicitRollover = shouldDeferImplicitReset(
     captureSessionTarget({ storeScope: storePath, sessionKey, agentId }),
+    !resetTriggered && !freshEntry && canReuseExistingEntry && entryFreshness?.fresh === false
+      ? entry?.sessionId
+      : undefined,
   );
-  const deferImplicitRolloverForActiveRun =
-    !resetTriggered &&
-    !freshEntry &&
-    canReuseExistingEntry &&
-    entryFreshness?.fresh === false &&
-    activeReplyOperation?.phase !== "queued" &&
-    activeReplyOperation?.sessionId === entry?.sessionId;
-  const effectiveFreshEntry = deferImplicitRolloverForActiveRun || freshEntry;
-  const retainPendingResetMarker = deferImplicitRolloverForActiveRun && entry?.updatedAt === 0;
+  const effectiveFreshEntry = deferImplicitRollover || freshEntry;
+  const retainPendingResetMarker = deferImplicitRollover && entry?.updatedAt === 0;
   const previousSessionEntry =
     (resetTriggered || !effectiveFreshEntry) && entry ? { ...entry } : undefined;
   const previousSessionEndReason = resetTriggered
@@ -691,11 +689,7 @@ async function initSessionStateAttemptLocked(
     sessionEntry.totalTokens = 0;
     sessionEntry.totalTokensFresh = true;
     sessionEntry.totalTokensVersion = SESSION_TOTAL_TOKENS_VERSION;
-    sessionEntry.inputTokens = undefined;
-    sessionEntry.outputTokens = undefined;
-    sessionEntry.estimatedCostUsd = undefined;
-    sessionEntry.cacheRead = undefined;
-    sessionEntry.cacheWrite = undefined;
+    Object.assign(sessionEntry, SESSION_RUN_USAGE_CLEAR_PATCH);
     sessionEntry.contextTokens = undefined;
     sessionEntry.contextTokensSource = undefined;
     sessionEntry.contextBudgetStatus = undefined;
@@ -719,6 +713,11 @@ async function initSessionStateAttemptLocked(
     sessionCtxForState.ConversationRouteContextObserved === true
       ? (conversationRouteContextFromMsgContext(sessionCtxForState) ?? null)
       : undefined;
+  let bindSessionCreation = params.bindSessionCreation;
+  if (entry && bindSessionCreation && params.adoptConcurrentSessionCreation) {
+    await params.adoptConcurrentSessionCreation();
+    bindSessionCreation = undefined;
+  }
   const committed = await measureDiagnosticsTimelineSpan("reply.session.commit", () => {
     if (
       entry &&
@@ -726,7 +725,7 @@ async function initSessionStateAttemptLocked(
       !previousSessionEntry &&
       !prepareParentFork &&
       !retiredLegacyMainDelivery &&
-      !params.bindSessionCreation &&
+      !bindSessionCreation &&
       routeContext === undefined &&
       !conversationIdentityFromSessionEntry(sessionEntry) &&
       // SAFETY: sessionEntry is assembled solely from SessionEntry fields.
@@ -747,7 +746,7 @@ async function initSessionStateAttemptLocked(
       return { ok: true as const, sessionEntry: entry, sessionStoreView };
     }
     return commitReplySessionInitialization({
-      bindCreation: params.bindSessionCreation,
+      bindCreation: bindSessionCreation,
       onCreated: params.onSessionCreated,
       ...sessionTarget,
       commitGuard: () => {

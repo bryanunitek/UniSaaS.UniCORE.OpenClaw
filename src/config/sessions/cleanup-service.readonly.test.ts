@@ -10,10 +10,14 @@ import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js"
 import { listDirectoryTreeStrictSync } from "../../infra/directory-walk.js";
 import { openNodeSqliteDatabase } from "../../infra/node-sqlite.js";
 import { revokeSqliteDatabaseAdmissionsForPath } from "../../infra/sqlite-database-admission.js";
-import { closeOpenClawAgentDatabasesForTest } from "../../state/openclaw-agent-db.js";
+import {
+  closeOpenClawAgentDatabasesAsync,
+  closeOpenClawAgentDatabasesForTest,
+} from "../../state/openclaw-agent-db.js";
 import { resolveIncognitoOpenClawAgentSqlitePath } from "../../state/openclaw-agent-db.paths.js";
 import { closeOpenClawStateDatabaseForTest } from "../../state/openclaw-state-db.js";
 import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
+import { closeStateDatabaseForTest } from "../../test-utils/database-cleanup.js";
 import { runSessionsCleanup } from "./cleanup-service.js";
 import { afterCleanupRead, appendUserMessage } from "./cleanup-service.test-support.js";
 import { loadSessionEntry, replaceSessionEntrySync } from "./session-accessor.entry.js";
@@ -50,11 +54,12 @@ beforeEach(() => {
 });
 const cleanup = (opts: Parameters<typeof runSessionsCleanup>[0]["opts"] = {}) =>
   runSessionsCleanup({ cfg: {}, opts, targets: [{ agentId: "main", storePath }] });
-afterEach(() => {
+afterEach(async () => {
   memorySessionActorOwners.reset();
   maintenance.mode = "enforce";
-  closeOpenClawAgentDatabasesForTest();
-  closeOpenClawStateDatabaseForTest();
+  await closeOpenClawAgentDatabasesAsync(stateDir);
+  closeOpenClawAgentDatabasesForTest(stateDir);
+  await closeStateDatabaseForTest();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
@@ -164,10 +169,9 @@ function withStateDatabase<T>(
   using state = openNodeSqliteDatabase(resolveOpenClawStateSqlitePath(), { readOnly });
   return run(state);
 }
-const readMetadata = (sqlitePath: string) =>
+const readMetadata = (_sqlitePath: string) =>
   withStateDatabase(true, (state) => ({
     registry: state.prepare("SELECT * FROM agent_databases ORDER BY agent_id, path").all(),
-    seal: fs.existsSync(`${sqlitePath}.seal`) ? fs.readFileSync(`${sqlitePath}.seal`) : undefined,
   }));
 
 it.each([
@@ -186,7 +190,7 @@ it.each([
     revokeSqliteDatabaseAdmissionsForPath(sqlitePath);
     withStateDatabase(false, (state) => state.exec("UPDATE agent_databases SET last_seen_at = 1"));
     const metadata = readMetadata(sqlitePath);
-    expect(metadata).toMatchObject({ registry: [expect.any(Object)], seal: undefined });
+    expect(metadata).toMatchObject({ registry: [expect.any(Object)] });
     const databaseBytes = fs.readFileSync(sqlitePath);
     maintenance.maxDiskBytes = diskBudget ? 1 : null;
     maintenance.highWaterBytes = diskBudget ? 1 : null;

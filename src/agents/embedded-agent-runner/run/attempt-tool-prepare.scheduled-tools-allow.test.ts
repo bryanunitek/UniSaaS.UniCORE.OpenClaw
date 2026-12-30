@@ -91,16 +91,7 @@ const baseConfig: OpenClawConfig = {
 const sessionKey = "agent:main:telegram:direct:owner";
 const toolsAllow = ["read", "group:web", "sessions_*", "message"];
 
-// Listing and explicit dispatch checks should not also run every tool implementation.
-const prepareTools = prepareToolRun.bind(undefined, false);
-
-async function prepareAndProbeTools(...args: Parameters<typeof prepareTools>) {
-  const run = await prepareToolRun(true, ...args);
-  return { ...run, ...expectDefined(run.probes, "tool call probes") };
-}
-
-async function prepareToolRun(
-  probeCalls: boolean,
+async function prepareTools(
   overrides: Partial<EmbeddedRunAttemptInternalParams>,
   config: OpenClawConfig = baseConfig,
   dispatchTool?: string,
@@ -141,6 +132,7 @@ async function prepareToolRun(
     runTrace: { traceId: "1234567890abcdef1234567890abcdef" },
     skillUsagePaths: [],
     skillsSnapshot: undefined,
+    skillEnv: undefined,
     codeModeSkills: [],
     toolSearchCatalogExecutor: async () => ({ content: [], details: {} }),
   });
@@ -187,17 +179,27 @@ async function prepareToolRun(
   const dispatched = target
     ? await rewrapToolWithBeforeToolCallHook(target).execute("dispatch", dispatchArgs)
     : undefined;
+  const refusals = await Promise.all(
+    tools.map(
+      async (tool) =>
+        [
+          tool.name,
+          await refusedVia(tool, Boolean(readRunOperatorAuthority(attempt)?.participationCeiling)),
+        ] as const,
+    ),
+  );
   return {
     dispatched,
     emptyAllowlistError: catalog.emptyExplicitToolAllowlistError?.message,
     catalogNames: [...catalog.toolSearchRunPlan.liveAllowedToolNames].toSorted(),
+    visible: catalog.effectiveTools.map((tool) => tool.name),
     listed: tools.map((tool) => tool.name).toSorted(),
-    probes: probeCalls
-      ? await probeToolCalls(
-          tools,
-          Boolean(readRunOperatorAuthority(attempt)?.participationCeiling),
-        )
-      : undefined,
+    callable: (
+      await Promise.all(tools.map(async (tool) => ((await executes(tool)) ? [tool.name] : [])))
+    )
+      .flat()
+      .toSorted(),
+    refusals,
     inherited: result.inheritedToolAllowlist
       ? [...result.inheritedToolAllowlist].toSorted()
       : undefined,
@@ -210,20 +212,6 @@ async function prepareToolRun(
     catalogEntries: result.toolSurfaceRuntime.toolSearchCatalogRef?.current?.entries ?? [],
     codeMode: result.codeModeControlsEnabledForRun,
     cell,
-  };
-}
-
-async function probeToolCalls(tools: AnyAgentTool[], validArgs: boolean) {
-  const refusals = await Promise.all(
-    tools.map(async (tool) => [tool.name, await refusedVia(tool, validArgs)] as const),
-  );
-  return {
-    callable: (
-      await Promise.all(tools.map(async (tool) => ((await executes(tool)) ? [tool.name] : [])))
-    )
-      .flat()
-      .toSorted(),
-    refusals,
   };
 }
 
@@ -363,6 +351,10 @@ it("keeps the session's tools listed on a scheduled run and refuses the rest vis
   const run = await prepareTools(scheduled, baseConfig, "exec");
   const user = await prepareTools({ runId: "user", trigger: "user", senderIsOwner: true });
   expect(run.listed).toEqual(user.listed);
+  const summary = await prepareTools({ ...scheduled, toolsAllow: [] }, baseConfig, "read");
+  expect(summary.visible).toEqual(user.visible);
+  expect(summary.callable).toEqual([]);
+  expect(summary.dispatched?.details).toMatchObject({ gated: true });
   expect(run.dispatched?.details).toMatchObject({ gated: true });
   expect(JSON.stringify(run.dispatched?.content)).toContain(
     "exec is outside the tools this run allows",
@@ -472,7 +464,7 @@ const expectedCallable: Record<(typeof refusalCases)[number]["name"], readonly s
 };
 
 it.each(refusalCases)("allows exactly the calls main allowed: $name", async (c) => {
-  const run = await prepareAndProbeTools(c.overrides as never, c.config);
+  const run = await prepareTools(c.overrides as never, c.config);
   expect(run.callable).toEqual(expectedCallable[c.name]);
   for (const [name, refused] of run.refusals) {
     expect({ name, ...refused }).toEqual({
@@ -519,10 +511,7 @@ it("keeps today's verdict for an allowlist naming an owner-only tool on a non-ow
 });
 
 it("refuses what a sender allow policy removed", async () => {
-  const allow = await prepareAndProbeTools(
-    guestGroup,
-    withSenderPolicy({ allow: ["read", "sessions_*"] }),
-  );
+  const allow = await prepareTools(guestGroup, withSenderPolicy({ allow: ["read", "sessions_*"] }));
   expect(allow.callable).toEqual([
     "dispatch_action",
     "read",
@@ -539,7 +528,7 @@ it("refuses what a sender allow policy removed", async () => {
 });
 
 it("never delegates or captures a tool the guest sender is refused", async () => {
-  const run = await prepareAndProbeTools(
+  const run = await prepareTools(
     { ...guestGroup, trigger: "user" },
     withSenderPolicy({ deny: ["exec", "world__calendar_list"] }),
   );
@@ -555,7 +544,7 @@ it("never delegates or captures a tool the guest sender is refused", async () =>
 });
 it("lists a host ring-zero tool the run allowlist does not name and refuses its calls", async () => {
   const run = await runWithAgentRingZeroTools([createStubTool("host_probe")], () =>
-    prepareAndProbeTools({ ...scheduled, runId: "ring" }),
+    prepareTools({ ...scheduled, runId: "ring" }),
   );
   expect(run.listed).toContain("host_probe");
   expect(run.callable).not.toContain("host_probe");
@@ -582,7 +571,7 @@ it("decides the computer schema from session facts, whatever the run allowlist n
 
 it("builds a registration-denied tool for the owner's list and refuses it for the guest", async () => {
   const config = withSenderPolicy({ deny: ["progress_card"] });
-  const guest = await prepareAndProbeTools(guestGroup, config);
+  const guest = await prepareTools(guestGroup, config);
   const owner = await prepareTools(
     { ...guestGroup, senderId: "owner", senderIsOwner: true },
     config,
@@ -593,12 +582,12 @@ it("builds a registration-denied tool for the owner's list and refuses it for th
 });
 
 it("narrows an isolated cron session to its allowlist and keeps a shared session's list fixed", async () => {
-  const isolated = await prepareAndProbeTools({
+  const isolated = await prepareTools({
     ...scheduled,
     runId: "iso",
     sessionKey: "agent:main:cron:nightly:run:r1",
   });
-  const shared = await prepareAndProbeTools({ ...scheduled, runId: "shared" });
+  const shared = await prepareTools({ ...scheduled, runId: "shared" });
   expect(isolated.listed).not.toContain("exec");
   expect(isolated.listed).toEqual(isolated.callable);
   expect(shared.listed).toContain("exec");
@@ -611,7 +600,7 @@ it.each([{ tools: undefined }, { tools: [] }, { tools: ["read", "sessions_list",
     const config = tools
       ? { ...baseConfig, agents: { entries: { main: { tools: { deny: ["web_fetch"] } } } } }
       : { ...baseConfig, tools: { ...baseConfig.tools, alsoAllow: ["*"] } };
-    const run = await prepareAndProbeTools(
+    const run = await prepareTools(
       {
         runId: "participant",
         trigger: "user",
@@ -748,11 +737,21 @@ it.each([sessionKey, "agent:main:cron:nightly:run:r1"])(
   },
 );
 
+it("refuses Code Mode execution for an empty scheduled tool allowance", async () => {
+  const summary = await prepareTools(
+    { ...scheduled, toolsAllow: [] },
+    { ...baseConfig, tools: { ...baseConfig.tools, codeMode: true } },
+    undefined,
+    "return 1",
+  );
+  expect(summary.cell).toMatchObject({ gated: true });
+});
+
 it.each([
   ["Code Mode", { codeMode: true }],
   ["Tool Search", { codeMode: false }],
 ] as const)("lists only an exact grant when it turns off %s", async (_name, tools) => {
-  const run = await prepareAndProbeTools(
+  const run = await prepareTools(
     { ...scheduled, exactToolGrant: { mode: "exact", allow: ["web_fetch"] } },
     { ...baseConfig, tools: { ...baseConfig.tools, ...tools } },
   );
@@ -766,7 +765,7 @@ it("keeps the session's tools listed for an exact grant when the session lists t
     ...baseConfig,
     tools: { ...baseConfig.tools, toolSearch: false },
   };
-  const run = await prepareAndProbeTools(
+  const run = await prepareTools(
     { ...scheduled, exactToolGrant: { mode: "exact", allow: ["web_fetch"] } },
     config,
   );

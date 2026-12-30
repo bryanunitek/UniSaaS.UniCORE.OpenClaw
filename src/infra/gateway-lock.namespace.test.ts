@@ -10,6 +10,7 @@ import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { acquireDoctorGatewayMaintenanceOwner } from "../commands/doctor-maintenance-foreground.js";
 import { resolveStateDir } from "../config/paths.js";
 import * as processIdentity from "../shared/pid-alive.js";
+import { restoreTimersAndMocks } from "../test-utils/mock-cleanup.js";
 import * as containerEnvironment from "./container-environment.js";
 import * as machineIdentity from "./current-machine-identity.js";
 import { mockLinuxNamespace } from "./gateway-lock-namespace.test-support.js";
@@ -100,10 +101,7 @@ describe("gateway lock namespaces", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-  });
+  afterEach(restoreTimersAndMocks);
 
   it.each(["discovered", "unavailable", "inherited"] as const)(
     "observes the Darwin machine once and carries its %s fact",
@@ -591,6 +589,65 @@ describe("gateway lock namespaces", () => {
       expect(fsSync.readFileSync(paths.ownerLockPath, "utf8")).not.toBe(record);
     } finally {
       await acquired?.release();
+    }
+  });
+
+  it.each([
+    { owner: "reused by a foreign thread", tgid: 41, startTime: 222, reclaim: true },
+    { owner: "reused by a foreign process", tgid: 42, startTime: 222, reclaim: true },
+    { owner: "live under another user", tgid: 42, startTime: 111, reclaim: false },
+    { owner: "hidden by unreadable procfs", reclaim: false },
+  ])("checks a PID it may not signal: $owner", async ({ tgid, startTime, reclaim }) => {
+    const env = await makeEnv();
+    const processNamespace = mockLinuxNamespace(env.OPENCLAW_STATE_DIR);
+    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    const kill = process.kill.bind(process);
+    vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (pid === 42) {
+        throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+      }
+      return kill(pid, signal);
+    });
+    const readFile = fsSync.readFileSync.bind(fsSync);
+    vi.spyOn(fsSync, "readFileSync").mockImplementation((file, options) => {
+      if (file === "/proc/self/status") {
+        return `NSpid:\t${process.pid}\n`;
+      }
+      if (typeof file !== "string" || !file.startsWith("/proc/42/")) {
+        return readFile(file, options);
+      }
+      if (tgid !== undefined && file === "/proc/42/status") {
+        return `State:\tS (sleeping)\nTgid:\t${tgid}\nThreads:\t2\n`;
+      }
+      if (tgid !== undefined && file === "/proc/42/stat") {
+        return `42 (other) S ${"0 ".repeat(18)}${startTime}`;
+      }
+      throw Object.assign(new Error("not readable"), { code: "EACCES" });
+    });
+    const paths = resolveGatewayLockPaths(env, resolveTestLockDir(env));
+    const record = JSON.stringify({
+      ...createLockPayload({ configPath: paths.configPath, startTime: 111 }),
+      pid: 42,
+      role: "gateway",
+      processNamespace,
+    });
+    const files = [paths.ownerLockPath, paths.stateLockPath];
+    for (const file of files) {
+      fsSync.mkdirSync(path.dirname(file), { recursive: true });
+      fsSync.writeFileSync(file, record);
+    }
+    if (reclaim) {
+      const acquired = await acquireForTest(env);
+      try {
+        expect(JSON.parse(fsSync.readFileSync(paths.ownerLockPath, "utf8")).pid).toBe(process.pid);
+      } finally {
+        await acquired?.release();
+      }
+      return;
+    }
+    await expect(acquireForTest(env)).rejects.toThrow("failed to acquire gateway state ownership");
+    for (const file of files) {
+      expect(fsSync.readFileSync(file, "utf8")).toBe(record);
     }
   });
 

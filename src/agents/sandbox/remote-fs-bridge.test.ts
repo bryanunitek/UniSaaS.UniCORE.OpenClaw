@@ -109,6 +109,24 @@ async function createFixture(remote = false, overrides?: Parameters<typeof creat
 
 describe("remote pinned read sources", () => {
   it.runIf(process.platform !== "win32")(
+    "protects OpenClaw ID keys through remote directory aliases",
+    async () => {
+      const { bridge, at, put, contents } = await createFixture(true);
+      await put("openclaw-id/gateway-v2.key", "fixture");
+      await put("openclaw-id/status.json", "ok");
+      await fs.symlink("openclaw-id", at("alias"));
+      const filePath = "alias/gateway-v2.key";
+      await expect(bridge.readFile({ filePath })).rejects.toThrow(/OpenClaw ID identity key/);
+      await expect(bridge.writeFile({ filePath, data: "changed" })).rejects.toThrow(
+        /OpenClaw ID identity key/,
+      );
+      await expect(bridge.readDirectory!({ filePath: "alias" })).resolves.toEqual([
+        { name: "status.json", isDirectory: false },
+      ]);
+      await contents("openclaw-id/gateway-v2.key", "fixture");
+    },
+  );
+  it.runIf(process.platform !== "win32")(
     "keeps protected aliases outside workspace provenance",
     async () => {
       const workspaceDir = await fs.realpath(tempDirs.make("remote-protected-read-"));
@@ -369,6 +387,20 @@ describe("remote sandbox fs bridge", () => {
 });
 
 describe.runIf(process.platform === "linux")("remote sandbox fs bridge (GNU shell)", () => {
+  it("reports failed forced removals and accepts an already missing file", async () => {
+    const { bridge, contents, put } = await createFixture(true);
+    await put("group/child.txt", "keep");
+
+    await expect(bridge.remove({ filePath: "group", force: true })).rejects.toThrow();
+    await contents("group/child.txt", "keep");
+
+    await bridge.remove({ filePath: "group/child.txt" });
+    await bridge.remove({ filePath: "group/child.txt", force: true });
+    await expect(bridge.remove({ filePath: "group/child.txt", force: false })).rejects.toThrow(
+      "Sandbox path not found",
+    );
+  });
+
   it("orders sandbox tools through one remote alias identity", async () => {
     const {
       workspaceDir,

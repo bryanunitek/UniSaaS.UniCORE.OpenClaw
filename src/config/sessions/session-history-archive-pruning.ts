@@ -3,6 +3,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { hasErrnoCode } from "../../infra/errno.js";
+import { readProcessClockNs } from "../../infra/process-clock.js";
 import type {
   SqliteWalCheckpointSnapshot,
   SqliteWalHealth,
@@ -83,7 +84,11 @@ export async function reclaimSqliteFreePages(
   let retries = 0;
   const deadline =
     limits?.maxElapsedMs === undefined ? undefined : performance.now() + limits.maxElapsedMs;
-  const gate = limits?.checkpointGate ?? { afterNs: process.hrtime.bigint(), completedAtNs: 0n };
+  const gate: Omit<SessionHistoryCheckpointGate, "databasePath"> = limits?.checkpointGate ?? {
+    afterNs: readProcessClockNs(),
+    completedAtNs: 0n,
+  };
+  gate.pagesBlockedBy = undefined;
   for (let pass = 0; remaining === undefined || remaining > 0; pass++) {
     if (pass > 0) {
       await setImmediate();
@@ -94,7 +99,7 @@ export async function reclaimSqliteFreePages(
     }
     const result = await reclaimPages(remaining, deadline);
     if (result.vacuumPasses > 0) {
-      gate.afterNs = result.checkpoint?.observedAtNs ?? process.hrtime.bigint();
+      gate.afterNs = result.checkpoint?.observedAtNs ?? readProcessClockNs();
     }
     const completedAtNs = result.checkpoint?.lastCompletedAtNs ?? 0n;
     if (completedAtNs > gate.completedAtNs) {
@@ -141,6 +146,11 @@ export async function reclaimSqliteFreePages(
       return false;
     }
     retries = 0;
+    if (!result.checkpointCompleted && result.checkpoint?.health.state === "blocked") {
+      gate.pagesBlockedBy = result.checkpoint;
+      limits?.onCheckpointIncomplete?.(result.checkpoint);
+      return true;
+    }
     const before = result.freePagesBefore;
     const after = result.remainingFreePages;
     if (before === null || after === null || before <= 0 || after >= before) {
@@ -202,7 +212,7 @@ async function pruneCanonicalSessionTranscriptArchivesToHighWater(
         params.archives.deletePublished(row),
       );
       if (params.checkpointGate) {
-        params.checkpointGate.afterNs = process.hrtime.bigint();
+        params.checkpointGate.afterNs = readProcessClockNs();
       }
       return true;
     });

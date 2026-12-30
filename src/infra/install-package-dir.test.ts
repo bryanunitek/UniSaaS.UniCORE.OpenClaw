@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../test/helpers/promise.js";
 import { withPluginLifecycleLease } from "../plugins/plugin-lifecycle-lease.js";
 import { runCommandWithTimeout, type SpawnResult } from "../process/exec.js";
-import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
+import { closeOpenClawStateDatabaseByPathAsync } from "../state/openclaw-state-db.js";
 import { createSuiteTempRootTracker } from "../test-helpers/temp-dir.js";
 import { expectedNpmCommand } from "../test-utils/npm-command.js";
 import { createCommandResult } from "../test-utils/npm-spec-install-test-helpers.js";
@@ -122,6 +122,31 @@ describe("installPackageDir", () => {
       });
       expect((await fs.readdir(targetDir)).toSorted()).toEqual(["input", "marker.txt"]);
       expect(await fs.readFile(path.join(targetDir, "marker.txt"), "utf8")).toBe("old");
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "protects an outward archive link when given an extracted source",
+    async () => {
+      const { fixtureRoot, sourceDir, targetDir } = await createFixture("archive-link");
+      const external = path.join(fixtureRoot, "outside.tgz");
+      const sourceArchivePath = path.join(targetDir, "local.tgz");
+      await fs.writeFile(external, "archive");
+      await fs.symlink(external, sourceArchivePath, "file");
+      const result = await installPackageDir({
+        ...updateOptions(sourceDir, targetDir),
+        sourceArchivePath,
+      });
+      expect(result).toMatchObject({
+        ok: false,
+        error: expect.stringContaining(
+          `source ${sourceArchivePath} is inside the install directory`,
+        ),
+      });
+      await expectText(targetDir, "old");
+      expect((await fs.lstat(sourceArchivePath)).isSymbolicLink()).toBe(true);
+      expect(await fs.readlink(sourceArchivePath)).toBe(external);
+      expect(await fs.readFile(external, "utf8")).toBe("archive");
     },
   );
 
@@ -321,7 +346,7 @@ describe("installPackageDir", () => {
 
     expect(await installPackageDir(updateOptions(sourceDir, targetDir))).toEqual({
       ok: false,
-      error: `failed to copy plugin: source ${sourceDir} contains ${path.dirname(targetDir)}, where the install is staged`,
+      error: `failed to copy plugin: source ${sourceDir} contains ${path.dirname(targetDir)}, where the install is staged. Copy the package to a separate directory outside the install tree and retry with that source path.`,
     });
     await expectMissingPath(path.join(sourceDir, "state"));
   });
@@ -822,7 +847,7 @@ describe("installPackageDir", () => {
         await expectText(originalBackup, "old");
       });
     } finally {
-      closeOpenClawStateDatabaseForTest();
+      await closeOpenClawStateDatabaseByPathAsync(leaseOptions.path);
     }
   });
 });

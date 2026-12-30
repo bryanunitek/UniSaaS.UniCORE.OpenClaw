@@ -42,6 +42,7 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { runGitReadOperation } from "../../infra/git-read-cache.js";
 import { resolveRecordedProjectByRoot } from "../../projects/project-registry.js";
 import { isIncognitoSessionKey } from "../../routing/session-key.js";
+import { sessionChanges } from "../../sessions/session-row-changes.js";
 import { operatorRefusalText } from "../operator-refusal.js";
 import { ADMIN_SCOPE } from "../operator-scopes.js";
 import { getSessionRowProjection } from "../session-row-projection-access.js";
@@ -388,6 +389,8 @@ export const worktreesHandlers: GatewayRequestHandlers = {
         respond(true, { removed: false, snapshotError: error.snapshotError }, undefined);
         return;
       }
+      const { UnstagedWorkspacePathError } =
+        await import("../worker-environments/local-workspace-checkpoint.js");
       const context = readingCleanupStatus
         ? "Cleanup status could not be read."
         : "Finalization reported an error.";
@@ -397,7 +400,9 @@ export const worktreesHandlers: GatewayRequestHandlers = {
       respondError(recorded ? respondCurrent : respond, ErrorCodes.UNAVAILABLE, message, {
         ...(error instanceof WorktreeSnapshotError
           ? { details: { snapshotError: error.snapshotError } }
-          : {}),
+          : !recorded && error instanceof UnstagedWorkspacePathError
+            ? { details: { code: "WORKSPACE_STAGE_CURRENT_PATH_UNSAFE" } }
+            : {}),
         retryable: false,
       });
       return;
@@ -465,6 +470,13 @@ export const worktreesHandlers: GatewayRequestHandlers = {
         signal: opts.signal ? AbortSignal.any([opts.signal, deadline.signal]) : deadline.signal,
       });
       commitGuard?.();
+      if (
+        existingRecord?.removedAt === undefined &&
+        record.ownerKind === "session" &&
+        record.ownerId
+      ) {
+        sessionChanges.emit({ sessionKey: record.ownerId, factsInvalidated: true });
+      }
       respond(true, publicWorktreeRecord(record, Boolean(params.expectedOwnerId)), undefined);
     } catch (error) {
       const reason = deadline.signal.aborted

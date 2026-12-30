@@ -1,5 +1,6 @@
 import { getRuntimeConfig } from "../../config/config.js";
 import { repositoryChatDispatchCredentialReader } from "../repository-dispatch.js";
+import { DevicePlacementUnavailableError } from "./device-placement-eligibility.js";
 import { DEVICE_WORKER_PROVIDER_ID } from "./device-provider-identity.js";
 import type { WorkerDevicePlacementRequirementResolver } from "./placement-dispatch-startup.js";
 import type { WorkerSessionPlacementStore } from "./placement-store.js";
@@ -10,6 +11,7 @@ import type {
 } from "./service-contract.js";
 import { resolveWorkerRetryProfile } from "./service-validation.js";
 import { canRedispatchFailedWorkerPlacement } from "./session-placement-lifecycle.js";
+import { WorkerRunnerUnavailableError } from "./tunnel-contract.js";
 
 export function createWorkerPlacementRedispatch(params: {
   placements: Pick<WorkerSessionPlacementStore, "readProjection">;
@@ -60,6 +62,7 @@ export function createWorkerPlacementRedispatch(params: {
     const profileSnapshot = resolveWorkerRetryProfile(previousEnvironment, {
       configured: workers?.profiles?.[profileId],
       requiredProfile: workers?.requiredProfile,
+      sandboxExec: devicePlacement?.sandboxExec,
     });
     signal?.throwIfAborted();
     assertCurrent();
@@ -74,30 +77,39 @@ export function createWorkerPlacementRedispatch(params: {
         assertCurrent,
       );
     const requiredProfile = workers?.requiredProfile;
-    return await params.dispatch(
-      {
-        ...identity,
-        machineClass,
-        os,
-        readNativeCredential,
-        profileId,
-        ...(requiredProfile ? { requiredProfile } : {}),
-        expectedPlacement: {
-          state: placement.state,
-          generation: placement.generation,
-          environmentId: placement.environmentId,
-          activeOwnerEpoch: placement.activeOwnerEpoch,
+    return await params
+      .dispatch(
+        {
+          ...identity,
+          machineClass,
+          os,
+          readNativeCredential,
+          profileId,
+          ...(requiredProfile ? { requiredProfile } : {}),
+          expectedPlacement: {
+            state: placement.state,
+            generation: placement.generation,
+            environmentId: placement.environmentId,
+            activeOwnerEpoch: placement.activeOwnerEpoch,
+          },
+          ...(devicePlacement ? { devicePlacement } : {}),
+          ...(providerId === DEVICE_WORKER_PROVIDER_ID && nodeDeviceId
+            ? { deviceId: nodeDeviceId }
+            : {}),
+          inheritedProfile: { providerId, profileSnapshot },
+          reusePreparedSetup: true,
         },
-        ...(devicePlacement ? { devicePlacement } : {}),
-        ...(providerId === DEVICE_WORKER_PROVIDER_ID && nodeDeviceId
-          ? { deviceId: nodeDeviceId }
-          : {}),
-        inheritedProfile: { providerId, profileSnapshot },
-        reusePreparedSetup: true,
-      },
-      undefined,
-      assertCurrent,
-      signal,
-    );
+        undefined,
+        assertCurrent,
+        signal,
+      )
+      .catch((error: unknown) => {
+        if (!(error instanceof DevicePlacementUnavailableError && error.offline)) {
+          throw error;
+        }
+        const unavailable = new WorkerRunnerUnavailableError();
+        unavailable.providerDispatchStarted = false;
+        throw unavailable;
+      });
   };
 }

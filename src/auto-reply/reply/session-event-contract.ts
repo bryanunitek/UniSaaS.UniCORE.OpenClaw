@@ -54,6 +54,7 @@ export type SessionEventOutcome = {
       | "replyDisposition"
       | "diagnostics"
       | "result"
+      | "checks"
       | "errorClassification"
       | "failureNotificationDetail"
       | "rateLimitResetAt"
@@ -89,6 +90,7 @@ export type SessionEventTarget = {
   generation: string;
   deliveryContext?: DeliveryContext;
   chatType?: SessionEntry["chatType"];
+  groupChannel?: string;
   settings?: Readonly<Pick<SessionEntry, "permissionMode" | "toolOverrides">> | undefined;
   toolsAllow?: ToolGrant;
   agentId?: string;
@@ -149,7 +151,7 @@ export type SessionEventOptions = {
       params: RestartProgressTarget & {
         replyToId?: string;
         text: string;
-        idempotencyKey: string;
+        idempotencyKey: `main-session-restart-recovery:${string}`;
       },
     ) => Promise<unknown>;
   };
@@ -167,6 +169,7 @@ export type SessionEventOptions = {
   replyExpectation?: "optional";
   assertCurrent?: () => void;
   recoverScriptWake?: { row: SessionPendingInputRow; origin: ScriptWakeOrigin };
+  recoverQueuedInput?: SessionPendingInputRow;
 };
 
 export type SessionEventSourcePolicy = Readonly<
@@ -174,6 +177,9 @@ export type SessionEventSourcePolicy = Readonly<
 >;
 
 export type ScheduledSessionAutomation = {
+  /** Read once at turn admission, after any wait for the destination. */
+  readOwnerReadOnly?: () => Promise<boolean>;
+  ownerReadOnly?: true;
   job: CronStoredJob;
   occurrence: import("../../cron/scheduled-occurrence.js").ScheduledOccurrence;
   modelFallbackPolicy?: {
@@ -223,6 +229,7 @@ export type ScheduledSessionAutomation = {
 
 export type SessionEventExecution = {
   handoffLane?: ReplyRunLane;
+  execCompletion?: true;
   execSourceRunId?: string;
   requiredQueuedStartScope?: SessionEventTarget["requiredQueuedStartScope"];
   scheduledOrigin?: true;

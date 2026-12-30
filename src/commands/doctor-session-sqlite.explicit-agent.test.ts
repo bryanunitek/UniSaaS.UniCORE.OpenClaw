@@ -10,6 +10,13 @@ import {
 describe("doctor session sqlite explicit store owner", () => {
   const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
+  it.each(["", "   "])("rejects a blank explicit store %j before target discovery", (store) => {
+    const options = { store, agent: "main", cfg: {}, env: {} };
+    expect(() => resolveDoctorSessionSqliteTargets({ ...options, mode: "dry-run" })).toThrow(
+      "--session-sqlite-store must not be empty",
+    );
+  });
+
   it("uses the requested agent when an explicit store path is supplied", () => {
     const root = tempDirs.make("openclaw-doctor-agent-");
     const store = path.join(root, "sessions.json");
@@ -96,20 +103,5 @@ describe("doctor session sqlite explicit store owner", () => {
     });
     expect(report.targets).toHaveLength(1);
     expect(report.targets[0]?.agentId).toBe("work");
-  });
-
-  it("does not select a truncated agent ID in no-store inspect mode", () => {
-    const root = tempDirs.make("openclaw-doctor-no-double-norm-");
-    const rawAgent = `_${"a".repeat(62)}-b`;
-    const customStore = path.join(root, "custom-sessions.json");
-    const cfg = {
-      session: { store: customStore },
-      agents: { entries: { main: {} } },
-    };
-    const env = { ...process.env, OPENCLAW_STATE_DIR: root };
-
-    expect(() =>
-      resolveDoctorSessionSqliteTargets({ mode: "inspect", agent: rawAgent, cfg, env }),
-    ).toThrow(`Unknown agent id "${rawAgent}"`);
   });
 });

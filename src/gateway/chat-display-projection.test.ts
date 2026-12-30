@@ -112,6 +112,31 @@ it("projects visible history without changing stored input", () => {
   );
 });
 
+it("projects only the saved task destination and waiting state, not private reports", () => {
+  const childSessionKey = "agent:main:subagent:sample-result";
+  const message = {
+    role: "custom",
+    customType: "subagent-completion-notice",
+    display: true,
+    content: "Task update saved.",
+    details: {
+      waiting: false,
+      childSessionKey,
+      runId: "internal",
+      task: "PRIVATE_TASK",
+      result: "PRIVATE_RESULT",
+    },
+  };
+  expect(projectStable([message])).toEqual([
+    { ...message, details: { waiting: false, childSessionKey } },
+  ]);
+  const [waiting] = projectStable([
+    { ...message, details: { waiting: true, childSessionKey: "agent:main:main" } },
+  ]);
+  expect(waiting).toMatchObject({ details: { waiting: true } });
+  expect(JSON.stringify(waiting)).not.toContain("agent:main:main");
+});
+
 it("preserves model-change labels without exposing other custom-message details", () => {
   const message = {
     role: "custom",
@@ -296,6 +321,29 @@ it("strips attachment capabilities even after another field changed", () => {
   );
 });
 
+it("removes Claude Code signatures from thinking blocks only", () => {
+  expectSanitized(
+    assistant(
+      [
+        { type: "thinking", thinking: "Check the date.", signature: "opaque" },
+        { type: "reasoning", text: "Check the time.", signature: "opaque", data: "opaque" },
+        { type: "redacted_thinking", data: "opaque" },
+        { type: "custom", signature: "kept", data: "kept" },
+      ],
+      {},
+    ),
+    assistant(
+      [
+        { type: "thinking", thinking: "Check the date." },
+        { type: "reasoning", text: "Check the time." },
+        { type: "redacted_thinking" },
+        { type: "custom", signature: "kept", data: "kept" },
+      ],
+      {},
+    ),
+  );
+});
+
 it("normalizes context markers independently from assistant billing", () => {
   const usage = { input: 6, output: 77, cacheRead: 54_631, totalTokens: 54_714 };
   const marker = { state: "available", promptTokens: 27_378, totalTokens: 27_379 };
@@ -316,6 +364,23 @@ it("normalizes context markers independently from assistant billing", () => {
     usage,
     usage,
     { ...usage, contextUsage: { state: "available", promptTokens: 0, totalTokens: 0 } },
+  ]);
+});
+
+it("sends canonical counters for replies saved with provider usage names", () => {
+  const usage = {
+    inputTokens: 1_200,
+    outputTokens: 340,
+    cache_read_input_tokens: 500,
+    cache_creation_input_tokens: 60,
+  };
+  const projected = sanitizeChatHistoryMessages([
+    assistant("done", { usage }),
+    assistant("done", { api: "cli", usage }),
+  ]) as Array<{ usage?: Record<string, unknown> }>;
+  expect(projected.map((entry) => entry.usage)).toMatchObject([
+    { input: 1_200, output: 340, cacheRead: 500, cacheWrite: 60 },
+    { input: 1_200, output: 340, cacheRead: 500, cacheWrite: 60 },
   ]);
 });
 
@@ -582,6 +647,28 @@ it.each([
   );
 });
 
+it("keeps the local exec destination through history projection but not for pending approval", () => {
+  const row = (status: string) => ({
+    role: "toolResult",
+    toolName: "exec",
+    toolCallId: status,
+    content: [text("output")],
+    details: { status, host: "gateway", approvalNote: { decision: "deny", text: "Old note" } },
+  });
+  const [failed, pending, bound] = projectStable([
+    row("failed"),
+    row("approval-pending"),
+    {
+      ...row("completed"),
+      toolName: "node_exec",
+      details: { status: "completed", nodeId: "ssh:Lab" },
+    },
+  ]);
+  expect(bound?.details).toMatchObject({ nodeId: "ssh:Lab" });
+  expect(failed?.details).toEqual({ host: "gateway", status: "failed" });
+  expect(pending?.details).toBeUndefined();
+});
+
 const execStatus = {
   exitCode: 7,
   durationMs: 12.5,
@@ -741,6 +828,26 @@ it.each([undefined, "", "   ", "Desktop-specific failure details"])(
     }
   },
 );
+
+it("restores the Ollama startup guidance over a saved model-unavailable card", () => {
+  const [row] = projectStable([
+    {
+      ...terminal(),
+      content: "Ollama isn’t responding. Check that it’s running.",
+      details: {
+        runId: "run-a",
+        summaryAsTitle: true,
+        cause: { provider: "ollama", failoverReason: "route_unavailable" },
+        presentation: { title: "Model unavailable", recoveries: ["choose_model"] },
+      },
+    },
+  ]);
+  expect(readRunFailureNotice(row)?.presentation).toEqual({
+    title: "Ollama isn’t responding.",
+    description: "Check that it’s running.",
+    recoveries: ["retry"],
+  });
+});
 
 describe("recoverable oversized workspace receipts", () => {
   const fallback = "Your request couldn't be completed.";

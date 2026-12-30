@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { listAgentIds, resolveAgentWorkspaceDir } from "../agents/agent-scope-config.js";
 import { measureGatewayBootstrapStep } from "../cli/startup-trace.js";
 import type { DoctorStartupMigration } from "../commands/doctor-startup-migrations.js";
 import type { LegacyConfigUpdatePlan } from "../commands/doctor/legacy-config-repair.js";
@@ -197,7 +198,7 @@ export async function upgradeStateDirectory(params: {
       projectedHeartbeat && !isDeepStrictEqual(projectedHeartbeat, heartbeatSource.sourceConfig)
         ? {
             config: projectedHeartbeat,
-            changes: heartbeatSource.changes,
+            changes: [...heartbeatSource.changes, ...heartbeatSource.warnings],
             pendingStateMigration: true as const,
           }
         : undefined;
@@ -297,6 +298,15 @@ export async function upgradeStateDirectory(params: {
         includeRepair = undefined;
         configWritePending = false;
         workDeferred = true;
+      } else if (snapshot.exists) {
+        if (configWritePending) {
+          const { captureConfigRootWriteTarget } = await import("../config/io.write-safety.js");
+          captureConfigRootWriteTarget(snapshot.path, fs);
+        }
+        await fs.promises.access(path.dirname(snapshot.path), fs.constants.W_OK);
+        if (includeTarget) {
+          await fs.promises.access(path.dirname(includeTarget), fs.constants.W_OK);
+        }
       }
     } catch (error) {
       warnMigration("config migration", error);
@@ -327,13 +337,20 @@ export async function upgradeStateDirectory(params: {
       if (convergenceNeeded || heartbeatMigration) {
         try {
           dataMigrations = await measureStateUpgradeStep("automation-plan", async () => {
-            const [{ withArtifactPreservingStateReads }, { planDoctorStartupMigrations }] =
-              await Promise.all([
-                import("./artifact-preserving-state-reads.js"),
-                import("../commands/doctor-startup-migrations.js"),
-              ]);
-            return withArtifactPreservingStateReads(() =>
-              planDoctorStartupMigrations({ cfg: config, env }),
+            const [
+              { withArtifactPreservingStateReads },
+              { withSqliteSnapshotReuse },
+              { planDoctorStartupMigrations },
+            ] = await Promise.all([
+              import("./artifact-preserving-state-reads.js"),
+              import("../infra/sqlite-snapshot-reuse.js"),
+              import("../commands/doctor-startup-migrations.js"),
+            ]);
+            // A WAL database on a cross-VM mount is copied to be read; planning shares one copy.
+            return withSqliteSnapshotReuse(() =>
+              withArtifactPreservingStateReads(() =>
+                planDoctorStartupMigrations({ cfg: config, env }),
+              ),
             );
           });
         } catch (error) {
@@ -402,11 +419,31 @@ export async function upgradeStateDirectory(params: {
           const { closeOpenClawStateDatabaseAsync } = await import("./openclaw-state-db-cache.js");
           await closeOpenClawStateDatabaseAsync();
         }
+        const migrationPaths = new Set(
+          dataMigrations.flatMap((owner) => (owner.prepareBackup ? owner.databasePaths : [])),
+        );
         const restoreTargets = skipMigration
           ? []
           : [
-              ...protectedTargets,
+              ...inventory.targets.filter(
+                (target) => protectedTargets.includes(target) || migrationPaths.has(target.path),
+              ),
               ...dataMigrations.flatMap((owner) => owner.fileTargets ?? []),
+              ...(heartbeatMigration && !restore?.existing
+                ? [
+                    ...new Set(
+                      listAgentIds(config).map((agentId) =>
+                        path.join(resolveAgentWorkspaceDir(config, agentId, env), "HEARTBEAT.md"),
+                      ),
+                    ),
+                  ]
+                    .filter(
+                      (file) =>
+                        fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() &&
+                        isUpgradeRestorePath(stateDir, file),
+                    )
+                    .map((file) => ({ path: file, engine: "file" as const }))
+                : []),
               ...(configWritePending || includeRepair || restampConfig
                 ? [{ path: snapshot.path, engine: "file" as const }]
                 : []),
@@ -433,7 +470,9 @@ export async function upgradeStateDirectory(params: {
             new Set([
               ...inventory.targets.map((target) => target.path),
               snapshot.path,
-              ...(restore?.existing?.files.map((file) => file.live) ?? []),
+              ...(restore?.existing?.files
+                .map((file) => file.live)
+                .filter((file) => path.basename(file) !== "HEARTBEAT.md") ?? []),
             ]),
             {
               config,
@@ -472,6 +511,7 @@ export async function upgradeStateDirectory(params: {
           {
             formatStartupMigrationFailure,
             logStateMigrationResult,
+            recordStartupMigrationWarnings,
             throwIfDoctorStateMigrationRefused,
           },
           { closeOpenClawStateDatabaseAsync },
@@ -493,7 +533,7 @@ export async function upgradeStateDirectory(params: {
           captureFreshDoctorMigrationTables,
           async (): Promise<StateUpgradeResult> => {
             for (const file of restore?.existing?.files ?? []) {
-              if (file.preimage !== null) {
+              if (file.preimage !== null && fs.existsSync(file.live)) {
                 recordDoctorMigrationFullBackup(file.live, { path: file.preimage });
               }
             }
@@ -652,6 +692,7 @@ export async function upgradeStateDirectory(params: {
                 if (legacy) {
                   logStateMigrationResult(legacy, log);
                   throwIfDoctorStateMigrationRefused(legacy.stepReceipts);
+                  recordStartupMigrationWarnings(legacy.warnings);
                 } else if (legacyState.agentDir.hasInspectionFailures) {
                   logStateMigrationResult({ ...legacyState, changes: [] }, log);
                   if (legacyState.warningDisposition !== "recoverable") {

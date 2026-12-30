@@ -693,6 +693,11 @@ public struct OpenClawChatMessage: Codable, Hashable, Identifiable, Sendable {
         let truncated: Bool?
         let tokensBefore: Double?
         let tokensAfter: Double?
+        struct TranscriptPosition: Codable, Hashable, Sendable {
+            let inherited: Bool?
+        }
+
+        var transcriptPosition: TranscriptPosition?
         var catalogSource: Bool?
         var catalogTruncated: Bool?
         var importedFrom: String?
@@ -747,6 +752,10 @@ public struct OpenClawChatMessage: Codable, Hashable, Identifiable, Sendable {
     }
 
     let sourceMetadata: SourceMetadata?
+    var isInheritedContext: Bool {
+        self.sourceMetadata?.transcriptPosition?.inherited == true
+    }
+
     var isCatalogTruncated: Bool {
         self.sourceMetadata?.catalogSource == true && self.sourceMetadata?.catalogTruncated == true
     }
@@ -1228,6 +1237,7 @@ public struct OpenClawChatMessage: Codable, Hashable, Identifiable, Sendable {
                     truncated: self.isTruncated ? true : nil,
                     tokensBefore: self.historyMarker?.tokensBefore,
                     tokensAfter: self.historyMarker?.tokensAfter,
+                    transcriptPosition: self.sourceMetadata?.transcriptPosition,
                     catalogSource: self.sourceMetadata?.catalogSource,
                     catalogTruncated: self.sourceMetadata?.catalogTruncated,
                     importedFrom: self.sourceMetadata?.importedFrom,
@@ -1294,6 +1304,7 @@ extension OpenClawChatMessage.OpenClawMetadata {
         self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated)
         self.tokensBefore = try container.decodeIfPresent(Double.self, forKey: .tokensBefore)
         self.tokensAfter = try container.decodeIfPresent(Double.self, forKey: .tokensAfter)
+        self.transcriptPosition = try? container.decodeIfPresent(TranscriptPosition.self, forKey: .transcriptPosition)
         self.catalogSource = try? container.decodeIfPresent(Bool.self, forKey: .catalogSource)
         self.catalogTruncated = try? container.decodeIfPresent(Bool.self, forKey: .catalogTruncated)
         self.importedFrom = try? container.decodeIfPresent(String.self, forKey: .importedFrom)
@@ -1402,6 +1413,7 @@ public struct OpenClawChatHistoryPayload: Codable, Sendable {
         let runId: String?
         let state: String
         let cancelled: Bool?
+        let queued: Bool?
     }
 
     private struct PendingInputs: Codable, Sendable {
@@ -1418,6 +1430,30 @@ public struct OpenClawChatHistoryPayload: Codable, Sendable {
             $0.state == "pending" && $0.cancelled == true ? $0.runId : nil
         })
         return ids
+    }
+
+    /// Inputs the Gateway queued for a later turn, whatever queue mode they were sent with. A pending input
+    /// without the queue mark (a steer staged for the current turn) is not one of them.
+    var heldInputRunIDs: Set<String> {
+        let receipts = self.inputReceipts ?? []
+        let exact = Set(receipts.compactMap(\.runId))
+        var ids = Set(receipts.compactMap {
+            $0.state == "pending" && $0.cancelled != true && $0.queued == true ? $0.runId : nil
+        })
+        ids.formUnion((self.pendingInputs?.items ?? []).compactMap {
+            guard let run = $0.runId, !exact.contains(run), $0.state == "queued" else { return nil }
+            return run
+        })
+        return ids
+    }
+
+    /// The runs replying now, out of the given ones. Inputs still waiting for their turn are left out.
+    func replyingRunIDs(among runIDs: [String]) -> [String] {
+        if let run = ChatPayloadDecoding.trimmedNonEmptyString(self.inFlightRun?.runId) {
+            return runIDs.filter { $0 == run }
+        }
+        let held = self.heldInputRunIDs
+        return runIDs.filter { !held.contains($0) }
     }
 
     func hasInputReceipt(for runID: String) -> Bool {

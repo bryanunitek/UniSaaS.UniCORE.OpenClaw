@@ -4,9 +4,11 @@ import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import type { SessionCreatedActor } from "../../config/sessions/session-entry-provenance.js";
 import type { SessionSourceAssertion } from "../../config/sessions/session-source-authority.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { readCronOperatorSnapshot } from "../../cron/operator-source-snapshot.js";
+import {
+  readCronOperatorSnapshot,
+  resolveCronCreatorSandbox,
+} from "../../cron/operator-source-snapshot.js";
 import { createCronExecutionId } from "../../cron/run-id.js";
-import { resolveCreatorSandbox } from "../../gateway/operator-role-policy.js";
 import { cronRunAcceptance } from "../../infra/agent-run-registry.automation.js";
 import {
   execRequestAbortSignal,
@@ -186,7 +188,7 @@ export function claimSessionEventOccurrenceInput(params: {
         ),
         {
           occurrenceId:
-            options.recoverScriptWake?.row.run_id ??
+            (options.recoverScriptWake?.row ?? options.recoverQueuedInput)?.run_id ??
             (options.source === "plugin" ? options.sourceTurnId : undefined),
           allowDuplicate:
             (options.source === "plugin" && Boolean(options.sourceTurnId)) ||
@@ -245,6 +247,7 @@ export function buildSessionEventContext(params: {
     | "scheduledAutomation"
     | "memoryImport"
     | "recoverScriptWake"
+    | "recoverQueuedInput"
     | "groupSpace"
     | "groupParentId"
     | "groupChannel"
@@ -349,9 +352,10 @@ export function buildSessionEventContext(params: {
   }
   const creatorSandbox =
     automation &&
-    resolveCreatorSandbox(params.cfg, {
+    resolveCronCreatorSandbox(params.cfg, {
       actor: "automationCreator" in params ? params.automationCreator : automation.job.createdActor,
-      openclawIdPrincipal: readCronOperatorSnapshot(automation.job)?.openclawIdPrincipal,
+      snapshot: readCronOperatorSnapshot(automation.job),
+      operatorAuthority: automation.operatorAuthority,
     });
   if (automation && (!target.sessionId || creatorSandbox)) {
     ctx.SessionCreation = {
@@ -458,7 +462,8 @@ export function buildSessionEventContext(params: {
   }
   setChannelSourceTurnId(
     ctx,
-    options.recoverScriptWake?.row.idempotency_key ?? options.sourceTurnId,
+    (options.recoverScriptWake?.row ?? options.recoverQueuedInput)?.idempotency_key ??
+      options.sourceTurnId,
   );
   return ctx;
 }

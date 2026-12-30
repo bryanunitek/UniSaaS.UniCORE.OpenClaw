@@ -1,4 +1,5 @@
-import { promptCachePrewarmRefusal } from "@openclaw/ai/internal/shared";
+import { isStringObject } from "node:util/types";
+import { isMessagesWebSearchTool, promptCachePrewarmRefusal } from "@openclaw/ai/internal/shared";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import type { SessionTranscriptTargetBinding } from "../../config/sessions/transcript-target-binding.js";
 import type { InternalSessionEntry } from "../../config/sessions/types.js";
@@ -10,7 +11,7 @@ import { supportsModelTools } from "../model-tool-support.js";
 import type { AnyAgentTool } from "../tools/common.js";
 import { isCurrentEmbeddedRunAttachment } from "./run-state.js";
 import { resolveActiveEmbeddedRunBySessionFile } from "./runs.js";
-import { replayData } from "./session-fork-data.js";
+import { isRawJson, replayData } from "./session-fork-data.js";
 import {
   indexSessionTools,
   isLegacyNodeTool,
@@ -29,7 +30,12 @@ const TOOL_CHOICE_NONE = new Map<Model["api"], "object" | "string">([
 ]);
 const OUTPUT_LIMIT_KEYS = ["max_tokens", "max_output_tokens", "max_completion_tokens"] as const;
 
-const serializeItem = (item: unknown, id: (value: string) => unknown, textBlocks = false) =>
+const serializeItem = (
+  item: unknown,
+  id: (value: string) => unknown,
+  textBlocks = false,
+  compareValue?: (value: unknown) => unknown,
+) =>
   JSON.stringify(item, (key, value: unknown) => {
     if (key === "cache_control") {
       return undefined;
@@ -37,21 +43,24 @@ const serializeItem = (item: unknown, id: (value: string) => unknown, textBlocks
     if (typeof value === "string" && TOOL_CALL_ID_KEYS.has(key)) {
       return id(value);
     }
-    return textBlocks && key === "content" && typeof value === "string"
-      ? [{ type: "text", text: value }]
-      : value;
+    if (textBlocks && key === "content" && typeof value === "string") {
+      return [{ type: "text", text: value }];
+    }
+    return compareValue ? compareValue(value) : value;
   });
 
-function compareItems(items: unknown[]) {
-  const ids: string[] = [];
-  const keys = items.map((item) =>
-    serializeItem(
-      item,
-      (value) => (ids.includes(value) ? ids.indexOf(value) : ids.push(value) - 1),
-      true,
-    ),
-  );
-  return { ids, keys };
+function compareItems(items: unknown[], compareValue: (value: unknown) => unknown) {
+  const ids = new Map<string, number>();
+  const id = (value: string) => {
+    const index = ids.get(value);
+    if (index !== undefined) {
+      return index;
+    }
+    ids.set(value, ids.size);
+    return ids.size - 1;
+  };
+  const keys = items.map((item) => serializeItem(item, id, true, compareValue));
+  return { ids: [...ids.keys()], keys };
 }
 
 function replayPreparedRequest(
@@ -71,8 +80,37 @@ function replayPreparedRequest(
   ) {
     return;
   }
-  const parent = compareItems(sentItems);
-  const own = compareItems(ownItems);
+  const largeStrings = new Map<string, string>();
+  const compareText = (value: string) => {
+    if (value.length < 256) {
+      return value.startsWith("\0") ? "\0" + value : value;
+    }
+    let token = largeStrings.get(value);
+    if (token === undefined) {
+      token = "\0" + largeStrings.size;
+      largeStrings.set(value, token);
+    }
+    return token;
+  };
+  const compareValue = (value: unknown) => {
+    if (typeof value === "string" || isStringObject(value)) {
+      return compareText(String(value));
+    }
+    if (
+      isRawJson?.(value) &&
+      isRecord(value) &&
+      typeof value.rawJSON === "string" &&
+      value.rawJSON.startsWith('"')
+    ) {
+      const decoded: unknown = JSON.parse(value.rawJSON);
+      return typeof decoded === "string" && JSON.stringify(decoded) === value.rawJSON
+        ? compareText(decoded)
+        : "\0raw" + value.rawJSON;
+    }
+    return value;
+  };
+  const parent = compareItems(sentItems, compareValue);
+  const own = compareItems(ownItems, compareValue);
   const unmatched = new Map<string, number>();
   for (const item of parent.keys) {
     unmatched.set(item, (unmatched.get(item) ?? 0) + 1);
@@ -163,6 +201,8 @@ export type SessionForkRequest = {
   livePromptCacheKey?: string;
   pin?: SessionForkPin;
   ownOutputLimit: boolean;
+  onContextLimit?: (recentContextWindow?: number) => void;
+  recentHistory?: true;
   cachePrewarm?: true;
   sourceTarget?: SessionTranscriptTargetBinding;
   cachedReply?: true;
@@ -175,14 +215,14 @@ export type SessionForkRequest = {
 /** Invalidate saved instructions and wire replay together before the fork builds its tools. */
 export function selectCompatibleSessionFork(
   fork: SessionForkRequest,
-  model: Partial<ForkModelTarget> & { compat?: unknown },
+  model: Partial<ForkModelTarget> & { wireModelId?: string; compat?: unknown },
 ): SessionForkRequest {
   const enabled = supportsModelTools(model);
   // Both a settled checkpoint and a live request may predate retargeting
   // of the same alias. Neither can supply instructions for a different model.
   const changed = (target?: ForkModelTarget) =>
     target !== undefined &&
-    (target.id !== model.id ||
+    (target.id !== (model.wireModelId ?? model.id) ||
       (target.api !== undefined && target.api !== model.api) ||
       (target.baseUrl !== undefined && target.baseUrl !== (model.baseUrl ?? null)));
   const modelChanged = changed(fork.pin?.target) || changed(fork.liveTarget);
@@ -287,15 +327,49 @@ export function listSessionForkTools(
 export function applySessionForkRequest(
   payload: Record<string, unknown>,
   fork: SessionForkRequest,
-  run: { api: Model["api"]; allowedTools: readonly string[] },
+  run: {
+    api: Model["api"];
+    allowedTools: readonly string[];
+    nativeWebSearchAllowedByToolPolicy?: boolean;
+  },
 ): void {
   const { api, allowedTools } = run;
   const prepared = fork.preparedRequest;
+  const changedTarget =
+    prepared !== undefined && payload.model !== undefined && prepared.model !== payload.model;
+  if (changedTarget && fork.cachePrewarm) {
+    throw promptCachePrewarmRefusal("a changed model route");
+  }
+  if (changedTarget && fork.cachedReply) {
+    throw new Error(
+      "Session model changed. Start a regular turn before reusing this session's cached prompt.",
+    );
+  }
   const toolFree = allowedTools.length === 0;
   const listed = prepared && !toolFree ? requestToolNames(prepared) : undefined;
   const optional = new Set(fork.optionalTools);
   const required = allowedTools.filter((name) => !optional.has(name));
-  if (prepared && (toolFree || required.every((name) => listed?.has(name)))) {
+  const freshTools = Array.isArray(payload.tools) ? payload.tools : [];
+  const freshSearch = freshTools.filter(isMessagesWebSearchTool);
+  const admittedSearch = run.nativeWebSearchAllowedByToolPolicy === true ? freshSearch : [];
+  if (freshSearch.length && !admittedSearch.length) {
+    const allowed = freshTools.filter((tool) => !isMessagesWebSearchTool(tool));
+    if (allowed.length) {
+      payload.tools = allowed;
+    } else {
+      delete payload.tools;
+      delete payload.tool_choice;
+    }
+    if (isRecord(payload.tool_choice) && payload.tool_choice.name === "web_search") {
+      delete payload.tool_choice;
+    }
+  }
+  if (
+    prepared &&
+    !changedTarget &&
+    sameToolParameters(requestTools(prepared).filter(isMessagesWebSearchTool), admittedSearch) &&
+    (toolFree || required.every((name) => listed?.has(name)))
+  ) {
     const own = OUTPUT_LIMIT_KEYS.map((key) => [key, payload[key]] as const);
     replayPreparedRequest(payload, prepared);
     if (fork.ownOutputLimit) {
@@ -384,11 +458,15 @@ export function readLiveSessionForkRequest(params: {
   const prepared = live.preparedRequest;
   return {
     // The key can already exist before the first request body. Admit both against the wire ID.
-    liveTarget: { id: live.model.id, api: live.model.api, baseUrl: live.model.baseUrl ?? null },
+    liveTarget: {
+      id: live.model.wireModelId ?? live.model.id,
+      api: live.model.api,
+      baseUrl: live.model.baseUrl ?? null,
+    },
     livePromptCacheKey: live.promptCacheKey,
     ...(prepared &&
     prepared.model.provider === live.model.provider &&
-    prepared.model.id === live.model.id
+    (prepared.model.wireModelId ?? prepared.model.id) === (live.model.wireModelId ?? live.model.id)
       ? {
           preparedRequest: prepared.body,
           preparedModelToolsEnabled: supportsModelTools(prepared.model),

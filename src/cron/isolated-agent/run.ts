@@ -238,8 +238,10 @@ async function runCronIsolatedAgentTurnInTrace(
                 throw new Error("Automation run owner is closed");
               }
             };
-            const resolveUnstartedTerminalMetadata = () =>
-              executionStarted ? undefined : { executionStarted: false, providerStarted: false };
+            const resolveExecutionStartedMetadata = () =>
+              executionStarted
+                ? { executionStarted: true }
+                : { executionStarted: false, providerStarted: false };
             let admissionDeferredReason: "busy" | "active-hours" | undefined;
             const ownReplyOperation = getCurrentSessionControllerOwner();
             const resolveRecoveryClassification = (includePendingTools = false) =>
@@ -380,6 +382,7 @@ async function runCronIsolatedAgentTurnInTrace(
             let interruptedByRestart = false;
             let finalModelResponse: string | undefined;
             let cronRunSessionCleanupHandled = false;
+            let latestPromptDenial: CronCompletedPromptRun["carriedExecDenial"];
             let completedPromptRuns: readonly CronCompletedPromptRun[] = [];
             let hadPotentialSideEffects = false;
             let promptAdmission:
@@ -463,7 +466,7 @@ async function runCronIsolatedAgentTurnInTrace(
                     capture: (phase, resultOrError, extraData) =>
                       lifecycle.capture(phase, resultOrError, {
                         ...extraData,
-                        ...resolveUnstartedTerminalMetadata(),
+                        ...resolveExecutionStartedMetadata(),
                       }),
                   },
                   onPromptAdmission: (admission) => {
@@ -473,7 +476,11 @@ async function runCronIsolatedAgentTurnInTrace(
                   onExecutionStarted: notifyExecutionStarted,
                   onExecutionPhase: notifyExecutionPhase,
                   onLaneWait: params.onLaneWait,
+                  onPromptFailure: (denial) => {
+                    latestPromptDenial = denial;
+                  },
                   onPromptCompleted: (runs) => {
+                    latestPromptDenial = runs.at(-1)?.carriedExecDenial;
                     completedPromptRuns = runs;
                     if (
                       !hadPotentialSideEffects &&
@@ -505,7 +512,7 @@ async function runCronIsolatedAgentTurnInTrace(
                 operation: ownReplyOperation,
                 signal: abortSignal,
               });
-              lifecycle.emit("end", execution.runResult, resolveUnstartedTerminalMetadata());
+              lifecycle.emit("end", execution.runResult, resolveExecutionStartedMetadata());
               finalModelResponse = resolveDiagnosticModelContentCapturePolicy(params.cfg)
                 .outputMessages
                 ? resolveDiagnosticModelResponse(execution.runResult)
@@ -555,6 +562,9 @@ async function runCronIsolatedAgentTurnInTrace(
                   finalized.rateLimitResetAt = runError.rateLimitResetAt;
                 }
               }
+              if (finalized.result && automationRun?.checks) {
+                finalized.checks = automationRun.checks;
+              }
               const delayMs = consumeCronNextCheckProposal(runId, params.job.id);
               if (finalized.status === "ok" && params.onRunCompleted) {
                 const { operatorAuthority } = prepared.context;
@@ -583,7 +593,7 @@ async function runCronIsolatedAgentTurnInTrace(
                 operation: ownReplyOperation,
                 signal: abortSignal,
               });
-              lifecycle.emit("error", err, resolveUnstartedTerminalMetadata());
+              lifecycle.emit("error", err, resolveExecutionStartedMetadata());
               interruptedByRestart =
                 resolveAgentRunErrorLifecycleFields(err, abortSignal).stopReason === "restart";
               await promptAdmission?.finish();
@@ -667,9 +677,12 @@ async function runCronIsolatedAgentTurnInTrace(
                 model: prepared.context.liveSelection.model,
                 diagnostics: mergeCronRunDiagnostics(
                   prepared.context.preflightDiagnostics,
+                  latestPromptDenial
+                    ? createCronRunDiagnosticsFromError("tool", latestPromptDenial.message)
+                    : undefined,
                   createCronRunDiagnosticsFromError(
                     isCronLaneTimeout ? "cron-setup" : "agent-run",
-                    isCronLaneTimeout ? error : err,
+                    isCronLaneTimeout || (failover && !recoveryClassification) ? error : err,
                   ),
                 ),
               });

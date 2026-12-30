@@ -9,9 +9,11 @@ import { createDeferredCore } from "../shared/deferred.js";
 import {
   type ReplyMessageInjectionTarget,
   type SessionControllerInput,
+  type SessionControllerMailbox,
   type SessionControllerSourceCustody,
   type SessionControllerSourceInjection,
   type SessionControllerWithdrawalHold,
+  holdsSessionControllerTurnOrder,
   inputCancellation,
   replyMessageInjectionTargetOwner,
 } from "./session-controller.contracts.js";
@@ -50,12 +52,62 @@ export function isSessionControllerSourceQueued(input: SessionControllerInput): 
   return input.phase === "preparing" || input.phase === "waiting" || input.phase === "injecting";
 }
 
+export function hasEarlierWaitingInput(input: SessionControllerInput, fromPerson = false): boolean {
+  return input.mailbox.entries.some(
+    (earlier) =>
+      earlier.sequence < input.sequence &&
+      isSessionControllerSourceQueued(earlier) &&
+      !earlier.claim &&
+      !earlier.injection?.submitted &&
+      !earlier.injection?.accepted &&
+      !earlier.retirementRequested &&
+      !earlier.abortSignal.aborted &&
+      (!fromPerson || (earlier.fromPerson ?? earlier.phase !== "waiting")),
+  );
+}
+
+export function hasEarlierTurnInput(input: SessionControllerInput): boolean {
+  return input.mailbox.entries.some(
+    (earlier) =>
+      earlier.sequence < input.sequence &&
+      earlier.phase !== "consumed" &&
+      holdsSessionControllerTurnOrder(earlier),
+  );
+}
+
 export function settleSessionControllerSourceInjectionOrder(
   input: SessionControllerInput,
   consumed: boolean,
 ): void {
   input.injectionAttempted = true;
   input.injectionOrder.settle(consumed);
+}
+
+const publishedTurns = new WeakSet<SessionControllerInput>();
+
+export function publishSessionControllerTurn(
+  input: SessionControllerInput,
+  reason: "mailbox" | "agent.input.queued" = "mailbox",
+): void {
+  if (
+    input.sourceAdapter?.projectSessionActive === false ||
+    publishedTurns.has(input) ||
+    input.retirementRequested ||
+    input.abortSignal.aborted
+  ) {
+    return;
+  }
+  publishedTurns.add(input);
+  const publish = (reasonToPublish: string) =>
+    emitSessionLifecycleEvent({
+      sessionKey: input.mailbox.key,
+      agentId: input.target?.agentId,
+      reason: reasonToPublish,
+      scope: "runtime",
+    });
+  const settled = () => publish("mailbox");
+  void input.settlement.promise.then(settled, settled);
+  publish(reason);
 }
 
 export function notifySessionControllerInputSteering(input: SessionControllerInput): void {
@@ -83,6 +135,17 @@ export function markSessionControllerInputQueuedBehindStuckRun(
   });
 }
 
+export function resolveSessionControllerInjectionSignal(
+  input: SessionControllerInput,
+  signal?: AbortSignal,
+): AbortSignal {
+  return AbortSignal.any(
+    [input.abortSignal, input.injection?.withdrawal.signal, signal].filter(
+      (candidate) => candidate !== undefined,
+    ),
+  );
+}
+
 export function beginSessionControllerSourceInjection(
   input: SessionControllerInput,
   options: {
@@ -107,7 +170,7 @@ export function beginSessionControllerSourceInjection(
     input.custody.cancellationRetired ||
     input.abortSignal.aborted
   ) {
-    return { admit: async () => false, accepted() {}, finish() {} };
+    return { admit: async () => false, submitted() {}, accepted() {}, finish() {} };
   }
   const phase = input.phase;
   const olderReservations = input.mailbox.entries
@@ -115,7 +178,7 @@ export function beginSessionControllerSourceInjection(
       (entry) =>
         entry.sequence < input.sequence && entry.phase !== "consumed" && entry.claim === undefined,
     )
-    .map((entry) => entry.injectionOrder.settled);
+    .map((entry) => entry.injectionOrder.submitted);
   const predecessor =
     input.policy.mode === "interrupt" || olderReservations.length === 0
       ? Promise.resolve(true)
@@ -125,6 +188,7 @@ export function beginSessionControllerSourceInjection(
     predecessor,
     settled: predecessor.then(() => outcome.promise),
     settle: outcome.resolve,
+    withdrawal: new AbortController(),
   };
   input.injectionAttempted = true;
   input.injection = pending;
@@ -166,6 +230,11 @@ export function beginSessionControllerSourceInjection(
     });
     input.injection = undefined;
     input.phase = phase;
+    if (!consumed && pending.withdrawal.signal.aborted) {
+      input.injectionWithdrawn = true;
+      input.steer = undefined;
+      input.steerNow = undefined;
+    }
     if (phase === "waiting" && input.custody.rpcAccepted) {
       notifyGatewayWorkMetricsChanged(input.mailbox.owner.aliases);
     }
@@ -205,6 +274,7 @@ export function beginSessionControllerSourceInjection(
           started ||
           finished ||
           input.injection !== pending ||
+          pending.withdrawal.signal.aborted ||
           input.phase !== "injecting" ||
           input.withdrawalHolds ||
           input.claim ||
@@ -236,6 +306,12 @@ export function beginSessionControllerSourceInjection(
         throw error;
       }
     },
+    submitted() {
+      if (started && !finished && input.injection === pending) {
+        pending.submitted = true;
+        input.injectionOrder.submit();
+      }
+    },
     accepted(accepted, steerNow) {
       if (!started || finished || input.injection !== pending) {
         return;
@@ -262,12 +338,7 @@ export function updateSessionControllerSourcePolicy(
   requestedPolicy: QueueSettings,
 ): void {
   const assertConfigurable = () => {
-    if (
-      input.phase === "consumed" ||
-      input.retirementRequested ||
-      input.injection ||
-      input.withdrawalHolds
-    ) {
+    if (input.phase === "consumed" || input.retirementRequested || input.injection) {
       throw new Error("Source policy is no longer configurable");
     }
     input.abortSignal.throwIfAborted();
@@ -318,6 +389,14 @@ export function markSessionControllerInputRetiring(input: SessionControllerInput
       notifyGatewayWorkMetricsChanged(input.mailbox.owner.aliases);
     }
   }
+}
+
+export function wakeSessionControllerMailbox(mailbox: SessionControllerMailbox): void {
+  if (mailbox.stalled) {
+    mailbox.stalled = false;
+    mailbox.dispatchEnabled = true;
+  }
+  mailbox.wake();
 }
 
 export function retireSessionControllerInput(input: SessionControllerInput): void {
@@ -390,7 +469,7 @@ export function retireSessionControllerInput(input: SessionControllerInput): voi
     } else {
       input.settlement.resolve();
     }
-    input.mailbox.wake();
+    wakeSessionControllerMailbox(input.mailbox);
   };
   void input.settlement.promise.catch(() => {});
   try {
@@ -522,17 +601,22 @@ export function holdSessionControllerSourceWithdrawal(
   }
   input.withdrawalHolds++;
   let released = false;
+  const cancellation = input[inputCancellation].signal;
+  // Cancellation invokes adapters while the input is still marked as cancelling.
+  const releaseCancelled = () => queueMicrotask(release);
   const release = () => {
     if (released || input.cancelling) {
       return;
     }
     released = true;
+    cancellation.removeEventListener("abort", releaseCancelled);
     input.withdrawalHolds--;
     if (input.retirementRequested || input.abortSignal.aborted) {
       retireSessionControllerInput(input);
     }
     input.mailbox.wake();
   };
+  cancellation.addEventListener("abort", releaseCancelled, { once: true });
   const commit = (reason?: unknown): boolean => {
     if (released || input.cancelling) {
       return false;

@@ -15,7 +15,10 @@ import {
   CLI_LIVE_SESSION_HOST_MEMORY_ERROR_CODE,
   FailoverError,
 } from "../../agents/failover/error.js";
-import { GENERIC_EXTERNAL_RUN_FAILURE_TEXT } from "../../agents/failover/user-copy.js";
+import {
+  GENERIC_EXTERNAL_RUN_FAILURE_TEXT,
+  LEGACY_EXTERNAL_RUN_FAILURE_TEXT,
+} from "../../agents/failover/user-copy.js";
 import type { FallbackAttempt } from "../../agents/model-fallback.types.js";
 import { makeAssistantMessageFixture } from "../../agents/test-helpers/assistant-message-fixtures.js";
 import {
@@ -47,6 +50,7 @@ import {
   getSessionControllerOperation,
 } from "../../sessions/session-controller.js";
 import {
+  holdSessionControllerSourceWithdrawal,
   claimSessionControllerInput,
   releaseSessionControllerClaim,
 } from "../../sessions/session-controller.mailbox.js";
@@ -54,6 +58,7 @@ import { captureCurrentReplyMessageInjectionTarget } from "../../sessions/sessio
 import { clearReplyRunForResetBySessionId } from "../../sessions/session-controller.stop-runtime.js";
 import { testing as controllerTesting } from "../../sessions/session-controller.test-support.js";
 import { createUserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.js";
+import { cleanupSessionStateForTest } from "../../test-utils/session-state-cleanup.js";
 import type { TemplateContext } from "../templating.js";
 import { successfulPolicyRetryCases } from "./agent-runner.policy-retry.test-fixtures.js";
 import { registerReasoningFallbackTests } from "./agent-runner.reasoning-fallback.test-support.js";
@@ -907,6 +912,36 @@ describe("runReplyAgent active steering", () => {
       runId: undefined,
       activeRunId: "plan-run",
     });
+  });
+
+  it("keeps a running plan follow-up while Stop removes the newer message", async () => {
+    await using plan = await startPlanFollowupTurn();
+    let hold: ReturnType<typeof holdSessionControllerSourceWithdrawal> | undefined;
+    vi.mocked(enqueueFollowupRun).mockImplementationOnce((...args) => {
+      hold = holdSessionControllerSourceWithdrawal(args[1].controllerInput!);
+      return enqueueQueuedFollowupRun(...args);
+    });
+    const { followupRun, run } = createMinimalRun({
+      opts: {
+        messageInjectionDisposition: "rejected",
+        messageInjectionRejection: { status: "rejected", reason: "tool_authority_mismatch" },
+      },
+      isActive: true,
+      shouldSteer: true,
+      resolvedQueueMode: "steer",
+      bindActiveAuthority: false,
+      activeBackendRunId: "plan-run",
+    });
+    await plan.start(prepareReplyToolAuthority(followupRun).requesterPrincipalKey);
+
+    await expect(run()).resolves.toBeUndefined();
+    const planResult = plan.planTurn.result;
+    hold!.commit(new Error("removed"));
+    hold!.release();
+
+    expect(vi.mocked(enqueueFollowupRun)).toHaveReturnedWith(true);
+    expect(planResult).toBeNull();
+    expect(state.activeBackendCancelMock).not.toHaveBeenCalled();
   });
 
   it("lets a Gateway-rejected steer supersede a running plan follow-up", async () => {
@@ -2630,13 +2665,9 @@ describe("runReplyAgent typing", () => {
       } else {
         expect(typing.startTypingOnText).toHaveBeenCalledWith(typingText);
       }
-      if (expected === undefined) {
-        expect(onToolResult).not.toHaveBeenCalled();
-      } else {
-        expect(onToolResult).toHaveBeenCalledExactlyOnceWith(expected);
-        if (!("text" in expected)) {
-          expect(onToolResult.mock.calls[0]?.[0].text).toBeUndefined();
-        }
+      expect(onToolResult).toHaveBeenCalledExactlyOnceWith(expected);
+      if (!("text" in expected)) {
+        expect(onToolResult.mock.calls[0]?.[0].text).toBeUndefined();
       }
     },
   );
@@ -2811,6 +2842,7 @@ describe("runReplyAgent typing", () => {
       ).toHaveLength(1);
       expect(phases, testCase.name).toContain("fallback_step");
     }
+    await cleanupSessionStateForTest({ stateDir: storeRoot });
     await rm(storeRoot, { recursive: true, force: true });
   });
 
@@ -2886,6 +2918,7 @@ describe("runReplyAgent typing", () => {
       expect(text).toContain("Summary: fallback=yes attempts=1");
       expect(consumeReplyUsageState(runId)?.resolvedRef).toBeUndefined();
     } finally {
+      await cleanupSessionStateForTest({ stateDir: root });
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -3340,6 +3373,54 @@ describe("runReplyAgent typing", () => {
     },
   );
 
+  it.each([true, false])(
+    "reconciles WebChat fallback with the transcript (recorded=%s)",
+    async (recorded) => {
+      const fallback = {
+        provider: "fixture",
+        model: "backup",
+        attempts: [
+          { provider: "fixture", model: "primary", error: "quota", reason: "rate_limit" as const },
+        ],
+      };
+      const transcript =
+        await import("../../agents/embedded-agent-runner/model-fallback-transcript.js");
+      const persist = vi
+        .spyOn(transcript, "persistModelFallbackTranscriptNotice")
+        .mockResolvedValue(recorded);
+      const fallbackSpy = vi
+        .spyOn(modelFallbackModule, "runWithModelFallback")
+        .mockImplementationOnce(makeCompletedFallbackRunner(fallback));
+      try {
+        const onBlockReply = vi.fn();
+        state.runEmbeddedAgentMock.mockResolvedValueOnce({
+          payloads: [{ text: "The report is ready." }],
+          meta: { agentMeta: { provider: fallback.provider, model: fallback.model } },
+        });
+        const { run } = createMinimalRun({
+          blockStreamingEnabled: true,
+          sessionCtx: { Provider: "webchat" },
+          runOverrides: { provider: "fixture", model: "primary" },
+          opts: { onBlockReply, providerNoticeDeliveryChannel: "webchat" },
+        });
+        const result = await run();
+        const replies = Array.isArray(result) ? result : result ? [result] : [];
+        expect(persist).toHaveBeenCalledOnce();
+        expect(onBlockReply).not.toHaveBeenCalled();
+        expect(replies).toMatchObject([
+          { isFallbackNotice: true, text: expect.stringContaining("Model Fallback:") },
+          { text: "The report is ready." },
+        ]);
+        expect(getReplyPayloadMetadata(replies[0] ?? {})?.modelFallbackNotice).toBe(
+          recorded ? true : undefined,
+        );
+      } finally {
+        persist.mockRestore();
+        fallbackSpy.mockRestore();
+      }
+    },
+  );
+
   it("sends one fallback notice per backup without blocking the next attempt", async () => {
     const { sessionEntry, sessionStore, storePath } = await makeSessionFixture();
     const onBlockReply = vi.fn();
@@ -3594,7 +3675,7 @@ describe("runReplyAgent typing", () => {
         case "genericExternal": {
           const classification = classifyEmbeddedAgentRunResultForModelFallback({
             ...candidate,
-            result: { payloads: [{ text: GENERIC_EXTERNAL_RUN_FAILURE_TEXT }], meta: {} },
+            result: { payloads: [{ text: LEGACY_EXTERNAL_RUN_FAILURE_TEXT }], meta: {} },
           });
           if (!classification || "error" in classification || !classification.reason) {
             throw new Error("Expected the external failure payload to produce fallback facts");
@@ -3847,16 +3928,30 @@ describe("runReplyAgent typing", () => {
   });
 
   it.each([
-    ["direct chats", "direct", "whatsapp", true, "on", undefined],
-    ["direct chats with verbosity off", "direct", "whatsapp", true, "off", undefined],
-    ["the owner's direct chat", "direct", "whatsapp", true, "on", "owner"],
-    ["a non-owner's direct chat", "direct", "whatsapp", false, "on", "member"],
-    ["internal clients", "direct", "webchat", true, "on", undefined],
-    ["group chats", "group", "whatsapp", false, "on", undefined],
-    ["channels", "channel", "whatsapp", false, "on", undefined],
+    ["direct chats", "direct", "whatsapp", true, "on", undefined, undefined],
+    ["direct chats with verbosity off", "direct", "whatsapp", true, "off", undefined, undefined],
+    ["the owner's direct chat", "direct", "whatsapp", true, "on", "owner", undefined],
+    ["a non-owner's direct chat", "direct", "whatsapp", false, "on", "member", undefined],
+    ["internal clients", "direct", "webchat", true, "on", undefined, undefined],
+    ["group chats", "group", "whatsapp", false, "on", undefined, undefined],
+    ["channels", "channel", "whatsapp", false, "on", undefined, undefined],
+    ["opted-in groups", "group", "whatsapp", true, "on", undefined, "all"],
+    ["opted-in channels", "channel", "whatsapp", true, "on", undefined, "all"],
+    ["opted-in members", "group", "whatsapp", true, "on", "member", "all"],
+    ["disabled direct notices", "direct", "whatsapp", false, "on", "owner", "off"],
+    ["synthetic turns", "direct", "whatsapp", false, "on", undefined, "all", true],
   ] as const)(
     "controls fallback notices for %s without changing state or lifecycle",
-    async (_label, chatType, messageProvider, noticeVisible, verbose, audience) => {
+    async (
+      _label,
+      chatType,
+      messageProvider,
+      noticeVisible,
+      verbose,
+      audience,
+      noticeMode,
+      synthetic?: boolean,
+    ) => {
       const { sessionStore, storePath } = await makeSessionFixture();
       let callCount = 0;
 
@@ -3866,7 +3961,7 @@ describe("runReplyAgent typing", () => {
         .mockImplementation(async (params: TestModelFallbackRunnerParams) => {
           const { provider, model } = params;
           callCount += 1;
-          if (callCount <= 2 || callCount === 5) {
+          if (callCount <= 5 || callCount === 8) {
             return {
               outcome: "completed" as const,
               result: await runFallbackModelAttempt(
@@ -3876,6 +3971,14 @@ describe("runReplyAgent typing", () => {
                 "rate_limit",
               ),
               ...fireworksCooldownFallback(),
+              attempts: [
+                {
+                  provider: "anthropic",
+                  model: "claude",
+                  reason: callCount <= 3 ? "auth" : "rate_limit",
+                  error: `429 sensitive provider diagnostic ${callCount === 5 ? "changed" : "original"}`,
+                },
+              ],
             };
           }
           return {
@@ -3901,7 +4004,11 @@ describe("runReplyAgent typing", () => {
               ChatType: chatType,
               MessageSid: `fallback-${++turnIndex}`,
             },
-            runOverrides: { messageProvider },
+            runOverrides: {
+              messageProvider,
+              config: { messages: { modelFallbackNotices: noticeMode } },
+              inputProvenance: synthetic ? { kind: "internal_system" } : undefined,
+            },
           });
           minimal.followupRun.providerFailureAudience = audience;
           return minimal.run();
@@ -3918,11 +4025,28 @@ describe("runReplyAgent typing", () => {
           kind: "active" as const,
           selectedModel: "anthropic/claude",
           activeModel: "deepinfra/moonshotai/Kimi-K2.5",
-          reason: "rate limit",
+          reason: "sign-in failed",
         };
         expect(sessionStore.main.fallbackNotice).toEqual(activeFallback);
         expect(requireStoredSessionEntry(storePath).fallbackNotice).toEqual(activeFallback);
         const repeated = await run();
+        const repeatedAgain = await run();
+        const reasonChanged = await run();
+        const reasonChangedText = (Array.isArray(reasonChanged) ? reasonChanged[0] : reasonChanged)
+          ?.text;
+        expect(reasonChangedText?.includes("Model Fallback:")).toBe(noticeVisible);
+        expect(
+          (Array.isArray(repeatedAgain) ? repeatedAgain[0] : repeatedAgain)?.text,
+        ).not.toContain("Model Fallback:");
+        if (chatType !== "direct") {
+          expect(reasonChangedText).not.toContain("sensitive provider diagnostic");
+        }
+        const detailsChanged = await run();
+        expect(
+          (Array.isArray(detailsChanged) ? detailsChanged[0] : detailsChanged)?.text?.includes(
+            "Model Fallback:",
+          ),
+        ).toBe(noticeVisible && chatType === "direct");
         const second = await run();
         const third = await run();
 
@@ -3945,7 +4069,9 @@ describe("runReplyAgent typing", () => {
           expect(firstText).toBe("final");
           expect(secondText).toBe("final");
         }
-        expect(phases.filter((phase) => phase === "fallback").length).toBe(1);
+        expect(phases.filter((phase) => phase === "fallback").length).toBe(
+          chatType === "direct" ? 3 : 2,
+        );
         expect(phases.filter((phase) => phase === "fallback_cleared").length).toBe(1);
         expect(sessionStore.main.fallbackNotice).toBeUndefined();
         expect(requireStoredSessionEntry(storePath).fallbackNotice).toBeUndefined();
@@ -3954,7 +4080,9 @@ describe("runReplyAgent typing", () => {
         expect(
           (Array.isArray(resumed) ? resumed[0] : resumed)?.text?.includes("Model Fallback:"),
         ).toBe(noticeVisible);
-        expect(phases.filter((phase) => phase === "fallback")).toHaveLength(2);
+        expect(phases.filter((phase) => phase === "fallback")).toHaveLength(
+          chatType === "direct" ? 4 : 3,
+        );
       } finally {
         fallbackSpy.mockRestore();
       }

@@ -142,7 +142,7 @@ it.skipIf(!isLiveTestEnabled() || !model || process.platform === "win32")(
         await page.goto(url.href);
         await page.getByRole("button", { name: "Copy memories…", exact: true }).click();
         await page.getByRole("button", { name: "Copy to Knowledge", exact: true }).click();
-        // Start resolves after tool preflight, session creation and chat.send admission.
+        // Copy resolves after tool preflight, session creation and chat.send admission.
         const dialog = page.getByRole("dialog");
         const rejected = dialog.locator(".knowledge-dialog-feedback.knowledge-error");
         await vi.waitFor(

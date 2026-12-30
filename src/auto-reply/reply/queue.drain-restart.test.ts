@@ -64,8 +64,7 @@ function enqueue(prompt: string, settings = defaults) {
   enqueueFollowupRun(key, createRun({ prompt }), settings);
 }
 const queuedState = () => getExistingFollowupQueue(key);
-const waitForRoots = (count = 0) =>
-  vi.waitFor(() => expect(getActiveGatewayRootWorkCount()).toBe(count));
+const waitForRoots = () => vi.waitFor(() => expect(getActiveGatewayRootWorkCount()).toBe(0));
 
 it.each(
   [
@@ -144,6 +143,68 @@ it.each(
     }
   },
 );
+
+it("settles a returned claim on overflow without a withdrawal hold", async () => {
+  const unavailable = new GatewayOperatorAccessUnavailableError();
+  const queued = createRun({ prompt: "withdraw after a transient refusal" });
+  const attempted = createDeferred();
+  const settings = { ...defaults, cap: 1, dropPolicy: "old" as const };
+  enqueueFollowupRun(key, queued, settings);
+  const input = queued.controllerInput!;
+  scheduleFollowupDrain(key, async (run) => {
+    attempted.resolve();
+    rejectQueuePreparation(run, unavailable);
+  });
+  await attempted.promise;
+  await waitForRoots();
+  expect(input.putBack).toBe(true);
+  input.mailbox.stalled = false;
+  input.mailbox.dispatchEnabled = false;
+  const next = createRun({ prompt: "replacement" });
+  expect(enqueueFollowupRun(key, next, settings, "none", undefined, false)).toBe(true);
+  expect(queuedState()?.items.map((item) => item.prompt)).toEqual(["replacement"]);
+  expect(input.custody.completed).toBe(true);
+  await expect(input.settlement.promise).resolves.toBeUndefined();
+});
+
+it("restarts a queue that gave up on a new message, but not during a Gateway restart or a later turn", async () => {
+  const refused = createDeferred();
+  const running = createDeferred();
+  const release = createDeferred();
+  const calls: string[] = [];
+  enqueue("first");
+  enqueue("second");
+  scheduleFollowupDrain(key, async (run) => {
+    calls.push(run.prompt);
+    if (calls.length === 1) {
+      refused.resolve();
+      rejectQueuePreparation(run, new GatewayOperatorAccessUnavailableError());
+    }
+    if (calls.length === 2) {
+      running.resolve();
+      await release.promise;
+    }
+  });
+  await refused.promise;
+  await waitForRoots();
+  await vi.waitFor(() => expect(queuedState()?.draining).toBe(false));
+  const signal = beginGatewayRestartSignalAdmission();
+  if (!signal) {
+    throw new Error("expected restart-signal fence");
+  }
+  const arrive = () => reserveSessionControllerSource(key, { policy: defaults });
+  const { mailbox } = arrive();
+  await nextTurn();
+  expect(calls).toEqual(["first"]);
+
+  expect(signal.rollback()).toBe(true);
+  await running.promise;
+  arrive();
+  expect(mailbox.dispatchEnabled).toBe(false);
+
+  release.resolve();
+  await vi.waitFor(() => expect(calls).toEqual(["first", "first", "second"]));
+});
 
 it("parks queued input when database admission closes until a fresh drain is requested", async () => {
   vi.useFakeTimers();
@@ -304,7 +365,7 @@ it.each(["open", "draining", "pending restart"] as const)(
 );
 
 it.each(["followup", "collect"] as const)(
-  "waits for a normal drain kick after a restart signal rolls back (%s)",
+  "resumes by itself after a restart signal rolls back (%s)",
   async (mode) => {
     resetGatewayWorkAdmission();
     const queueKey = `test-restart-signal-rollback-${mode}`;
@@ -324,10 +385,6 @@ it.each(["followup", "collect"] as const)(
       expect(execute).not.toHaveBeenCalled();
       expect(getExistingFollowupQueue(queueKey)?.items).toEqual([run]);
       expect(signal.rollback()).toBe(true);
-      await vi.waitFor(() => expect(getExistingFollowupQueue(queueKey)?.draining).toBe(false));
-      expect(getActiveGatewayRootWorkCount()).toBe(0);
-      expect(execute).not.toHaveBeenCalled();
-      scheduleFollowupDrain(queueKey, execute);
       await delivered.promise;
       await run.controllerInput!.settlement.promise;
       await run.controllerInput!.claim?.settlement.promise;

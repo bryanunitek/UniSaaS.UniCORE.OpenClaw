@@ -39,11 +39,13 @@ public final class OpenClawChatViewModel {
     let sourcePreviewState = ChatSourcePreviewState()
     var reactionState = ChatMessageReactionState()
     public let statusStrip = OpenClawChatStatusStrip()
-    var worktreeRestorePhase = ChatWorktreeRestorePhase.idle
 
     public var input: String = "" {
         didSet {
             guard !self.input.utf8.elementsEqual(oldValue.utf8) else { return }
+            if !self.sessionPresence.mentionPicks.isEmpty, !self.input.utf8.starts(with: oldValue.utf8) {
+                self.sessionPresence.mentionPicks = []
+            }
             self.noteComposerInputChanged()
         }
     }
@@ -106,6 +108,16 @@ public final class OpenClawChatViewModel {
     @ObservationIgnored
     var presentationModelCatalogRequest: (session: SessionSnapshot, requestID: UInt64, task: Task<Void, Never>)?
     var modelPickerFavorites: [String]
+    @ObservationIgnored
+    var modelFavoritesAgentID: String??
+    @ObservationIgnored
+    var modelFavoritesAreShared = false
+    @ObservationIgnored
+    var modelFavoritesRevision: UInt64 = 0
+    @ObservationIgnored
+    var modelFavoriteWrites = 0
+    @ObservationIgnored
+    var modelFavoriteWrite: Task<Void, Never>?
     var modelPickerRecents: [String]
     public internal(set) var slashCommands: [OpenClawChatCommandChoice] = []
     public internal(set) var isLoadingSlashCommands = false
@@ -507,6 +519,9 @@ public final class OpenClawChatViewModel {
     // answer in the same session does not adopt or suppress the wrong row.
     var runMessageScopesByRunID: [String: RunMessageScope] = [:]
     var provisionalFinalMessagesByID: [UUID: ProvisionalFinalMessage] = [:]
+    /// `/btw` replies and the question each answers. The Gateway saves neither, so both live in the open chat only
+    /// and never count as part of the main conversation's turns.
+    var sideQuestionIDsByReplyID: [UUID: UUID] = [:]
     var sessionGeneration: UInt64 = 0
     @ObservationIgnored private var branchRecoverySource: SessionSnapshot?
     private var bootstrapGeneration: UInt64 = 0
@@ -528,6 +543,9 @@ public final class OpenClawChatViewModel {
     /// This client's runs that a lifecycle failure settled before their chat error arrived, newest last.
     /// The chat error still carries the cause the status strip names.
     var lifecycleFailedLocalRunIDs: [String] = []
+    /// Local runs a sequence gap released before their terminal event; a late error still
+    /// reaches the user. A route change or reconnect clears them.
+    @ObservationIgnored var gapReleasedRunIDs = Set<String>()
     @ObservationIgnored
     nonisolated(unsafe) var activeSessionRunIndicatorTimeoutTask: Task<Void, Never>?
     var pendingRunWaitTimeoutMs: UInt64 = 120_000
@@ -869,13 +887,27 @@ public final class OpenClawChatViewModel {
     public func abort() {
         guard !self.usesWebConversation else { return }
         let runIDs = self.abortableRunIDs
+        let replying = self.replyingRunIDs
         let abortKey = self.currentAbortKey
         guard !runIDs.isEmpty, self.abortingSessions.insert(abortKey).inserted else { return }
         let sessionKey = self.sessionKey
         let transport = self.transport
         Task {
             defer { self.abortingSessions.remove(abortKey) }
-            for runID in runIDs {
+            var stopping = replying ?? []
+            if replying == nil {
+                do {
+                    let history = try await transport.requestHistory(
+                        sessionKey: sessionKey, cursor: nil, inputRunIDs: runIDs)
+                    stopping = history.replyingRunIDs(among: runIDs)
+                } catch {
+                    if self.currentAbortKey == abortKey {
+                        self.reportFailure(
+                            String(localized: "Couldn’t stop the reply. Try again."), error, while: "stop")
+                    }
+                }
+            }
+            for runID in stopping {
                 try? await transport.abortRun(sessionKey: sessionKey, runId: runID)
             }
         }
@@ -1521,6 +1553,7 @@ extension OpenClawChatViewModel {
         self.pendingLocalUserEchoMessageIDsByRunID.removeAll()
         self.runMessageScopesByRunID.removeAll()
         self.provisionalFinalMessagesByID.removeAll()
+        self.sideQuestionIDsByReplyID.removeAll()
         resetOutboxPresentationForSessionSwitch()
         self.sessionId = nil
         self.clearStreamingActivity()
@@ -1555,6 +1588,7 @@ extension OpenClawChatViewModel {
         self.replyTarget = nil
         self.runMessageScopesByRunID.removeAll()
         self.provisionalFinalMessagesByID.removeAll()
+        self.sideQuestionIDsByReplyID.removeAll()
         self.narration = ChatNarration()
         self.invalidateHistoryCursor(replacingCanonicalHistory: true)
         self.startBootstrap()

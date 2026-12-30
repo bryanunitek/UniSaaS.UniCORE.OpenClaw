@@ -10,6 +10,7 @@ import {
 } from "../../infra/kysely-sync.js";
 import { pruneMapToMaxSize } from "../../infra/map-size.js";
 import { sqlPublicationAnchor } from "../../infra/sql-connection.js";
+import { stageSqliteTransactionState } from "../../infra/sqlite-post-commit.js";
 import { hasUncommittedSqliteWrites } from "../../infra/sqlite-schema-facts.js";
 import {
   iterateUnindexedActiveTranscriptNavigation,
@@ -29,6 +30,7 @@ import {
   selectMessageRows,
   selectMessagePayload,
   selectMessageMetadata,
+  selectMessageMetadataWithBoundedPayload,
   type MessageRangeSelection,
   parseActiveTranscriptMessageRow,
   selectBoundedMessagePayload,
@@ -445,31 +447,45 @@ export function resolveTranscriptBoundaryWindow(
   scope: BoundaryWindowScope = "history",
   beforeRawSeq?: number,
 ): ResetMessageWindow | null {
-  if (beforeRawSeq !== undefined || hasUncommittedSqliteWrites(projection.database.db)) {
+  if (beforeRawSeq !== undefined) {
     return findLatestResetMessageWindow(projection, scope, beforeRawSeq);
   }
+  const uncommitted = hasUncommittedSqliteWrites(projection.database.db);
   const key = `${projection.database.path}\0${projection.resolved.sessionId}\0${scope}`;
   const cached = resetMessageWindowCache.get(key);
   const generation = projection.generation;
   if (cached?.database === projection.database.db && "window" in cached) {
-    if (cached.generation === generation && cached.indexedSeq === projection.state.indexedSeq) {
+    if (
+      !uncommitted &&
+      cached.generation === generation &&
+      cached.indexedSeq === projection.state.indexedSeq
+    ) {
       return cached.window;
     }
     if (cached.generation === generation && cached.window) {
       const latestBoundary = readLatestActiveBoundaryMetadata(projection, scope);
       if (latestBoundary?.seq === cached.window.boundarySeq) {
-        cacheResetMessageWindow(key, { ...cached, indexedSeq: projection.state.indexedSeq });
+        if (!uncommitted) {
+          cacheResetMessageWindow(key, { ...cached, indexedSeq: projection.state.indexedSeq });
+        }
         return cached.window;
       }
     }
   }
   const window = findLatestResetMessageWindow(projection, scope);
-  cacheResetMessageWindow(key, {
+  const entry = {
     database: projection.database.db,
     generation,
     indexedSeq: projection.state.indexedSeq,
     window,
-  });
+  };
+  if (!uncommitted) {
+    cacheResetMessageWindow(key, entry);
+  } else {
+    stageSqliteTransactionState(projection.database.db, {
+      commit: () => cacheResetMessageWindow(key, entry),
+    });
+  }
   return window;
 }
 
@@ -655,6 +671,58 @@ export function* iterateVisibleMessageMetadata(
   }
 }
 
+export function* iterateBoundedVisibleMessageMetadata(
+  projection: CurrentTranscriptProjection,
+  start: number,
+  endExclusive: number,
+  maxBytes: number,
+) {
+  const { database, resolved } = projection;
+  const maxRowBytes = Math.floor(maxBytes / (endExclusive - start));
+  for (const range of selectVisibleMessageRanges(projection, start, endExclusive)) {
+    const rows =
+      "positions" in range
+        ? iterateSqliteQuerySync(
+            database.db,
+            selectMessageMetadataWithBoundedPayload(
+              selectMessageRows(database, resolved.sessionId, range),
+              maxRowBytes,
+            ),
+          )
+        : getMessageRangeReaders(database).boundedMetadata({
+            sessionId: resolved.sessionId,
+            start: range.start,
+            endExclusive: range.endExclusive,
+            maxBytes: maxRowBytes,
+          });
+    for (const row of rows) {
+      yield { ...row, needsPayload: row.serialized_bytes > maxRowBytes };
+    }
+  }
+}
+
+export function readCachedVisibleTranscriptStats(
+  database: CurrentTranscriptProjection["database"],
+  sessionId: string,
+  version: CurrentTranscriptProjection["version"],
+): SessionTranscriptContextStats | undefined {
+  if (hasUncommittedSqliteWrites(database.db)) {
+    return undefined;
+  }
+  const cached = resetMessageWindowCache.get(`${database.path}\0${sessionId}\0context`);
+  const stats = cached && "window" in cached ? cached.stats : undefined;
+  if (
+    cached?.database === database.db &&
+    stats &&
+    stats.version.generation === version.generation &&
+    stats.version.rawSeq === version.rawSeq &&
+    stats.version.updatedAt === version.updatedAt
+  ) {
+    return stats.value;
+  }
+  return undefined;
+}
+
 export function readVisibleTranscriptStats(
   projection: CurrentTranscriptProjection,
 ): SessionTranscriptContextStats {
@@ -665,18 +733,13 @@ export function readVisibleTranscriptStats(
     const { eventCount, sizeBytes } = projection.contextMetadata;
     return { eventCount, sizeBytes, boundaryActivePosition: -1 };
   }
-  const key = `${projection.database.path}\0${projection.resolved.sessionId}\0context`;
-  const cacheable = !hasUncommittedSqliteWrites(projection.database.db);
-  const cached = cacheable ? resetMessageWindowCache.get(key) : undefined;
-  const stats = cached && "window" in cached ? cached.stats : undefined;
-  if (
-    cached?.database === projection.database.db &&
-    stats &&
-    stats.version.generation === projection.version.generation &&
-    stats.version.rawSeq === projection.version.rawSeq &&
-    stats.version.updatedAt === projection.version.updatedAt
-  ) {
-    return stats.value;
+  const cached = readCachedVisibleTranscriptStats(
+    projection.database,
+    projection.resolved.sessionId,
+    projection.version,
+  );
+  if (cached) {
+    return cached;
   }
   const window = findLatestResetMessageWindow(projection, "context");
   const metadata = selectActiveTranscriptMetadataRows(projection.database)
@@ -716,7 +779,8 @@ export function readVisibleTranscriptStats(
     sizeBytes: (row?.size_bytes ?? 0) + (window?.contextPrefixSizeBytes ?? 0),
     boundaryActivePosition: window?.boundaryActivePosition ?? -1,
   });
-  if (cacheable) {
+  if (!hasUncommittedSqliteWrites(projection.database.db)) {
+    const key = `${projection.database.path}\0${projection.resolved.sessionId}\0context`;
     cacheResetMessageWindow(key, {
       database: projection.database.db,
       generation: projection.generation,

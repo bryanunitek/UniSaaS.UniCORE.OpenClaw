@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import {
@@ -5,11 +6,7 @@ import {
   type AssistantMessageEvent,
 } from "openclaw/plugin-sdk/llm";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  awaitGateBeforeSettlement,
-  createDeferred,
-  withinTest,
-} from "../../../../test/helpers/promise.js";
+import { createDeferred } from "../../../../test/helpers/promise.js";
 import { useAutoCleanupTempDirTracker } from "../../../../test/helpers/temp-dir.js";
 import { CliPluginInvocationResources } from "../../../cli/plugin-invocation-resources.js";
 import { captureRuntimeConfigAsyncReader } from "../../../config/config.js";
@@ -49,6 +46,7 @@ import {
   mergeAgentRunAttemptTerminal,
   projectAgentRunAttemptTerminal,
 } from "../../agent-run-terminal-outcome.js";
+import { createTestCheckpoint } from "../../entered-gate.test-support.js";
 import { withPreparedEmbeddedRunToolAuthority } from "../../harness/tool-authority.runtime.js";
 import { observeSettlement } from "../../promise-settlement.test-support.js";
 import { createAgentCleanupScope } from "../../run-cleanup-timeout.js";
@@ -63,6 +61,7 @@ import {
   clearPromptCacheObservations,
   declarePromptHistoryRewrite,
 } from "../prompt-cache-observability.js";
+import { checkpointSummaryRequest } from "../provider-prompt-state.js";
 import { detachActiveEmbeddedRun } from "../runs.js";
 import { testing as embeddedRecoveryTesting } from "../runs.test-support.js";
 import { abortable } from "./abortable.js";
@@ -119,7 +118,7 @@ it("reuses the fresh post-compaction measurement without forgetting missing cach
   const { agent } = fixture.input.prepared.sessionRuntime.agentSession.activeSession;
   const request = async (content: string, promptTokens: number) => {
     const context = { messages: [{ role: "user" as const, content, timestamp: 1 }] };
-    const previousRequest = await guards.onModelRequest(model, context);
+    const { previousRequest } = await guards.onModelRequest(model, context);
     const stream = await agent.streamFn(model, context, { signal: fixture.controller.signal });
     await stream.result();
     guards.onModelUsage({
@@ -194,14 +193,63 @@ it.each([
       const observed = await next.streamGuards.onModelRequest(testModel, {
         messages: [...messages, { ...user, content: "next" }],
       });
-      expect(observed?.contextTokens).toBe(fresh ? 1101 : undefined);
+      expect(observed.previousRequest?.contextTokens).toBe(fresh ? 1101 : undefined);
     } finally {
       clearPromptCacheObservations(attempt.sessionId);
     }
   },
 );
 
+it("reports only embedded model starts outside boundary compaction to Telegram QA", async () => {
+  const fixture = await createFixture(() => {
+    const stream = createAssistantMessageEventStream();
+    stream.end(createAssistant(testModel, "private response"));
+    return stream;
+  });
+  fixture.input.setup.recordPrepWait = vi.fn();
+  const events: unknown[] = [];
+  const diagnostics = channel("openclaw.qa.telegram.v1");
+  const collect = (value: unknown) => events.push(value);
+  diagnostics.subscribe(collect);
+  try {
+    await fixture.streamGuards.measureRequestBoundaryCompaction(async () => {
+      await (await checkpointSummaryRequest.run(true, fixture.open)).result();
+    });
+    expect(events).toEqual([]);
+    await (await fixture.open()).result();
+    expect(events).toEqual([15]);
+  } finally {
+    diagnostics.unsubscribe(collect);
+  }
+});
+
 describe("installed replay repair ownership", () => {
+  it("reports the dispatch wait once a boundary checkpoint has finished summarizing", async () => {
+    const source = createAssistantMessageEventStream();
+    const fixture = await createFixture(() => source);
+    const waits: string[] = [];
+    fixture.input.setup.recordPrepWait = (name) => waits.push(name);
+    const summaryStarted = createDeferred();
+    const compacting = fixture.streamGuards.measureRequestBoundaryCompaction(async () => {
+      const stream = await checkpointSummaryRequest.run(true, fixture.open);
+      summaryStarted.resolve();
+      await stream.result();
+    });
+    try {
+      await Promise.race([summaryStarted.promise, compacting]);
+      expect(fixture.input.setup.emitPrepStageSummary).not.toHaveBeenCalled();
+      source.end(createAssistant(testModel, [{ type: "text", text: "Synthetic checkpoint" }]));
+      await compacting;
+      expect(waits).toEqual(["model-dispatch.compaction-summary"]);
+      expect(fixture.input.setup.emitPrepStageSummary).toHaveBeenCalledExactlyOnceWith(
+        "model-dispatch",
+      );
+    } finally {
+      source.end();
+      await compacting;
+    }
+  });
+
   it("does not join absent replay repairs for streamed deltas", async () => {
     const originalWrap = streamWrappers.wrapStreamObjectSettlement;
     const join = vi.fn<() => Promise<unknown>>();
@@ -531,7 +579,7 @@ it.for(["caller cancellation", "reclamation"] as const)(
     });
     setDiagnosticsEnabledForProcess(true);
     startDiagnosticRunActivityTracking();
-    const enteredProvider = createDeferred();
+    const enteredProvider = createTestCheckpoint();
     const providerAborted = createDeferred();
     const releaseProvider = createDeferred();
     const work = new AsyncWorkScope();
@@ -740,12 +788,9 @@ it.for(["caller cancellation", "reclamation"] as const)(
       void active.catch(() => {});
       const activeSettled = observeSettlement(active);
       const ownerSettled = observeSettlement(operation.ownerSettlement);
-      await withinTest(
-        awaitGateBeforeSettlement(
-          enteredProvider.promise,
-          active,
-          "Watchdog attempt settled before entering the provider",
-        ),
+      await enteredProvider.waitBefore(
+        active,
+        "Watchdog attempt settled before entering the provider",
         signal,
       );
       if (!prepared || !attemptControls || !lateTranscriptWrite) {

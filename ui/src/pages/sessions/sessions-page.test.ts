@@ -2,7 +2,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ControlUiAction } from "../../../../src/plugin-sdk/control-ui.js";
 import { createDeferred } from "../../../../test/helpers/promise.js";
-import { GatewayRequestError } from "../../api/gateway-connect-errors.ts";
 import type { GatewaySessionRow, SessionsListResult } from "../../api/types.ts";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { showInputDialog } from "../../components/input-dialog.tsx";
@@ -18,6 +17,7 @@ import type {
 } from "../../lib/sessions/session-capability.ts";
 import { registerSessionPluginAction } from "../../test-helpers/control-ui-plugin-action.ts";
 import { createTestGatewayClient } from "../../test-helpers/gateway-client.ts";
+import { gatewayRequestError } from "../../test-helpers/gateway-errors.test-support.ts";
 import {
   gatewayHelloForMethods,
   sessionMutationGatewayHello,
@@ -238,9 +238,7 @@ describe("sessions page lifecycle", () => {
   it.each([
     [new Error("Rename unavailable. Try again."), "Rename unavailable. Try again."],
     [
-      new GatewayRequestError({
-        code: "INVALID_REQUEST",
-        message: "label already in use: Retryable rename",
+      gatewayRequestError("INVALID_REQUEST", "label already in use: Retryable rename", {
         details: { code: "ARCHIVED_SESSION_LABEL_IN_USE" },
       }),
       "An archived session uses this name. Look in Sessions → Archived.",
@@ -529,8 +527,12 @@ describe("sessions page lifecycle", () => {
       const target = sessionRow("work", { key: "agent:writer:work" });
       const { page, sessions, connection, deleteRequest, query, setRows } =
         await createDeletionPage([target], "writer");
+      const requestStarted = createDeferred();
       const response = createDeferred<SessionDeleteOutcome>();
-      deleteRequest.mockReturnValueOnce(response.promise);
+      deleteRequest.mockImplementationOnce(() => {
+        requestStarted.resolve();
+        return response.promise;
+      });
       connection.emit({ sessionKey: target.key });
       vi.mocked(showConfirmDialog).mockResolvedValue(true);
       const selectRow = async () => {
@@ -548,7 +550,7 @@ describe("sessions page lifecycle", () => {
         const button = page.querySelector<HTMLButtonElement>(".sessions-selection__delete");
         expect(button).toBeDefined();
         button!.click();
-        await waitForFast(() => expect(deleteRequest).toHaveBeenCalledOnce());
+        await requestStarted.promise;
         expect(deleteRequest).toHaveBeenCalledExactlyOnceWith({
           key: target.key,
           deleteTranscript: true,

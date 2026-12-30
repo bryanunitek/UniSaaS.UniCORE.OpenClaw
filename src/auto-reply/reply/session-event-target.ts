@@ -31,6 +31,7 @@ import { readChannelContextGatewayContextResolver } from "../../channels/message
 import { getRuntimeConfigSnapshot } from "../../config/runtime-snapshot.js";
 import { canonicalizeMainSessionAlias } from "../../config/sessions/main-session.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
+import { isSameSessionOccurrence } from "../../config/sessions/session-archive-undo.js";
 import { isSessionDeliveryGenerationUnavailableError } from "../../config/sessions/session-delivery-generation-errors.js";
 import {
   composeSessionSourceAssertion,
@@ -377,6 +378,7 @@ export async function captureSessionEventTargetForHost(
       deliveryContext: structuredClone(deliveryContextFromSession(entry)),
       chatType: resolveEffectiveReplyRoute({ ctx: { InternalTurnSource: "event" }, entry })
         .chatType,
+      groupChannel: entry?.groupChannel,
       settings: producerSettings
         ? narrowSessionEventSettings(producerSettings, destinationSettings)
         : structuredClone(destinationSettings),
@@ -977,8 +979,7 @@ export function combineSessionEventTargetsForHost(
       target.agentId !== first.agentId ||
       target.sessionKey !== first.sessionKey ||
       target.storePath !== first.storePath ||
-      target.sessionId !== first.sessionId ||
-      target.lifecycleRevision !== first.lifecycleRevision ||
+      !isSameSessionOccurrence(target, first) ||
       target.chatType !== first.chatType ||
       targetScopes.get(target)?.interaction !== targetScopes.get(first)?.interaction ||
       targetScopes.get(target)?.operatorSource !== targetScopes.get(first)?.operatorSource ||

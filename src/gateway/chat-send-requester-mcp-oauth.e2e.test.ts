@@ -13,7 +13,7 @@ import * as promptState from "../agents/embedded-agent-runner/session-prompt-sta
 import { requesterMcpOAuthIdentity } from "../agents/mcp-oauth-identity.js";
 import { readMcpOAuthCredentialsStatus } from "../agents/mcp-oauth.js";
 import { seedMcpOAuthStoreForTest } from "../agents/mcp-oauth.test-support.js";
-import { clearConfigCache, clearRuntimeConfigSnapshot } from "../config/config.js";
+import { clearRuntimeConfigSnapshot } from "../config/config.js";
 import { resetConfigOverrides } from "../config/runtime-overrides.js";
 import { clearSessionStoreCacheForTest } from "../config/sessions/store-writer-state.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
@@ -57,7 +57,6 @@ afterEach(async () => {
   }
   resetConfigOverrides();
   clearRuntimeConfigSnapshot();
-  clearConfigCache();
   clearSessionStoreCacheForTest();
   resetAgentEventsForTest({ preserveListeners: true });
 });
@@ -848,6 +847,22 @@ it.each(["direct", "dispatch_action", "code-mode", "direct-no-search"] as const)
         .soft(surfaces.map((request) => request[surface]).join("\n"), `Bob's ${surface}`)
         .not.toContain(marker);
     }
+
+    phase = "Alice's call after Bob joined";
+    const returnPromptStart = prompt.mock.results.length;
+    expect
+      .soft(await ask(gateway.client, sessionKey, "Which account am I using?"))
+      .toContain("signed in as alice-account");
+    expect
+      .soft(accounts.toolCallAccounts)
+      .toEqual(["alice-account", "bob-account", "alice-account"]);
+    expect
+      .soft(
+        prompt.mock.results
+          .slice(returnPromptStart)
+          .map((result) => (result.type === "return" ? result.value.seriesStatus : undefined)),
+      )
+      .toContain("restarted:requester-mcp-listing");
   },
 );
 

@@ -7,6 +7,7 @@ import type {
 } from "acpx/runtime";
 import {
   consumeAcpTurnStream,
+  createAcpToolTracker,
   createLazyAcpElicitationHandler,
 } from "openclaw/plugin-sdk/acp-runtime";
 import {
@@ -18,7 +19,7 @@ import {
 } from "openclaw/plugin-sdk/agent-core";
 import {
   buildCurrentInboundPrompt,
-  emitAgentEventWithAssistantSourceIfCurrent,
+  createAgentHarnessAttemptLifecycle,
 } from "openclaw/plugin-sdk/agent-harness-attempt-runtime";
 import {
   AgentHarnessPreflightError,
@@ -28,6 +29,7 @@ import {
   buildHarnessVisibleReplyGuidance,
   clearActiveEmbeddedRun,
   emitAgentEvent,
+  emitAgentEventWithAssistantSourceIfCurrent,
   formatErrorMessage,
   isSubagentSessionKey,
   resolveBootstrapContextForRun,
@@ -44,6 +46,7 @@ import {
 import {
   type ContextHandoffRecord,
   createNativeSessionBindingScope,
+  emitContextHandoff,
   selectNativeSwitchHistory,
   withContextHandoff,
 } from "openclaw/plugin-sdk/agent-harness-session-runtime";
@@ -98,6 +101,9 @@ type AgentEvent = Parameters<NonNullable<AgentHarnessAttemptParamsV2["onAgentEve
 type ActiveRunInjection = NonNullable<
   Parameters<typeof setActiveEmbeddedRun>[1]["messageInjectionV2"]
 >;
+
+const ACP_TOOL_NARRATION =
+  'Before each tool batch, tell the user in one short sentence what you are doing next (e.g. "Checking the config first.").';
 
 // Gemini-based ACP agents sometimes close their silent reply with Liquid tags
 // ("NO_REPLY{% endraw %}"). Read that line as the plain token; core rules do the rest.
@@ -426,6 +432,19 @@ async function assembleHandoffContext(params: {
   return { promptParts, images };
 }
 
+/** Same rule as the host's findAcpRequest, for entries this turn already read. */
+function isAcpRequest(entry: SessionEntry, requestId?: string) {
+  if (entry.type !== "message") {
+    return false;
+  }
+  const key: unknown = Reflect.get(entry.message, "idempotencyKey");
+  return requestId === undefined
+    ? typeof key === "string" && key.includes(":acp:")
+    : key === `${requestId}:acp:assistant` ||
+        (entry.message.role === "user" &&
+          (entry.id === requestId || requestId.startsWith(`${entry.id}:acp:`)));
+}
+
 function isSteeredInput(entry: SessionEntry) {
   if (entry.type !== "message" || entry.message.role !== "user") {
     return false;
@@ -575,6 +594,11 @@ export async function runAcpHarnessAttempt(params: {
   let segmentMessageId: string | undefined;
   let segmentMayBeSilent = true;
   let sawSilentSegment = false;
+  let toolStarts = 0;
+  let lastSilentAt = -1;
+  let lastVisibleAt = -1;
+  let segmentFirstAt = -1;
+  let segmentLastAt = -1;
   let fallbackBoundary = false;
   let toolBoundaryPending = false;
   let preToolEmitted = false;
@@ -608,9 +632,12 @@ export async function runAcpHarnessAttempt(params: {
   const finishSegment = () => {
     if (isSilentReplyText(plainSilentLine(segmentText))) {
       sawSilentSegment = true;
+      lastSilentAt = segmentFirstAt;
     } else if (segmentText.trim()) {
       text = joinedText();
+      lastVisibleAt = segmentLastAt;
     }
+    segmentFirstAt = -1;
     segmentText = "";
     segmentMessageId = undefined;
     segmentMayBeSilent = true;
@@ -622,7 +649,7 @@ export async function runAcpHarnessAttempt(params: {
   let settled = false;
   let lastActivityAtMs = 0;
   let userWaits = 0;
-  const runningTools = new Set<string>();
+  const tools = createAcpToolTracker();
   const awaitUser = async <T>(wait: () => Promise<T>): Promise<T> => {
     userWaits += 1;
     try {
@@ -807,8 +834,9 @@ export async function runAcpHarnessAttempt(params: {
       (compacting ||
         (started &&
           (userWaits > 0 ||
+            tools.commandRunning() ||
             Date.now() - lastActivityAtMs <
-              (runningTools.size ? ACP_QUIET_TOOL_MS : ACP_ACTIVITY_GRACE_MS)))),
+              (tools.running() ? ACP_QUIET_TOOL_MS : ACP_ACTIVITY_GRACE_MS)))),
     isCompacting: () => compacting,
     cancel: () => controller.abort(),
     abort: () => controller.abort(),
@@ -1010,11 +1038,33 @@ export async function runAcpHarnessAttempt(params: {
       controller.abort();
     }, input.timeoutMs);
     timer.unref();
-    const sessionContext = await SessionManager.openModelContextAsync(transcript, {
-      cwd: input.workspaceDir,
-      signal,
-    });
-    const entries = sessionContext.getBranch();
+    const { findAcpRequest } = input.hostCapabilities;
+    const readHistory = (forkRead?: "history") =>
+      SessionManager.openModelContextAsync(transcript, {
+        cwd: input.workspaceDir,
+        signal,
+        forkRead,
+      });
+    const sessionContext = await readHistory(findAcpRequest && "history");
+    let entries = sessionContext.getBranch();
+    let partial = entries.some((entry) => entry.type === "compaction" || entry.type === "reset");
+    const findRequest = async (requestId?: string) => {
+      const find = () => entries.findLast((entry) => isAcpRequest(entry, requestId));
+      const kept = find();
+      if (kept || !partial) {
+        return kept;
+      }
+      try {
+        // SAFETY: the host returns the stored transcript entry unchanged.
+        return (await findAcpRequest?.(requestId, signal)) as SessionEntry | undefined;
+      } catch (error) {
+        signal.throwIfAborted();
+        log.warn(`ACP lookup failed (${toErrorObject(error, "").name}); reading full history`);
+        entries = (await readHistory()).getBranch();
+        partial = false;
+        return find();
+      }
+    };
     messages = sessionContext.buildSessionContext().messages;
     assertActive();
     const contained =
@@ -1036,11 +1086,7 @@ export async function runAcpHarnessAttempt(params: {
         runKind: input.bootstrapContextRunKind,
       });
     const sessionBootstrap =
-      params.agent === "antigravity" &&
-      !entries.some((entry) => {
-        const key = entry.type === "message" ? Reflect.get(entry.message, "idempotencyKey") : null;
-        return typeof key === "string" && key.includes(":acp:");
-      })
+      params.agent === "antigravity" && !(await findRequest())
         ? await resolveBootstrap()
         : undefined;
     assertActive();
@@ -1060,30 +1106,16 @@ export async function runAcpHarnessAttempt(params: {
     assertActive();
     const { lastRequestId } = prepared;
     const resumed = !lastRequestId && prepared.status.sessionOrigin === "resume";
-    let previousIndex = -1;
-    let interrupted = false;
-    if (lastRequestId) {
-      const assistantKey = `${lastRequestId}:acp:assistant`;
-      previousIndex = entries.findLastIndex(
-        (entry) =>
-          entry.type === "message" &&
-          "idempotencyKey" in entry.message &&
-          entry.message.idempotencyKey === assistantKey,
+    const previousEntry = lastRequestId ? await findRequest(lastRequestId) : undefined;
+    if (lastRequestId && !previousEntry) {
+      throw new Error(
+        "ACP conversation history cannot be reconciled; reset this session before continuing",
       );
-      if (previousIndex < 0) {
-        previousIndex = entries.findLastIndex(
-          (entry) =>
-            entry.type === "message" &&
-            entry.message.role === "user" &&
-            (entry.id === lastRequestId || lastRequestId.startsWith(`${entry.id}:acp:`)),
-        );
-        if (previousIndex < 0) {
-          throw new Error(
-            "ACP conversation history cannot be reconciled; reset this session before continuing",
-          );
-        }
-        interrupted = true;
-      }
+    }
+    const interrupted = previousEntry?.type === "message" && previousEntry.message.role === "user";
+    if (interrupted && !entries.includes(previousEntry) && entries.some(isSteeredInput)) {
+      // Whether that request received these steers depends on the entries between them.
+      entries = (await readHistory()).getBranch();
     }
     await recorder?.persistApproved({ expectedSessionId: input.sessionId });
     assertActive();
@@ -1091,10 +1123,13 @@ export async function runAcpHarnessAttempt(params: {
     if (recorder && (recorder.isBlocked() || !recorder.hasPersisted() || !admission)) {
       throw new Error("ACP input was not admitted to its transcript");
     }
-    const requestAnchor =
-      admission?.entryId ??
-      entries.findLast((entry) => entry.type === "message" && entry.message.role === "user")?.id ??
-      input.runId;
+    const findLastInput = () =>
+      entries.findLast((entry) => entry.type === "message" && entry.message.role === "user")?.id;
+    if (partial && !admission && !findLastInput()) {
+      entries = (await readHistory()).getBranch();
+    }
+    const previousIndex = entries.findIndex((entry) => entry.id === previousEntry?.id);
+    const requestAnchor = admission?.entryId ?? findLastInput() ?? input.runId;
     const bootstrapAppended =
       systemPromptAppend !== undefined &&
       !lastRequestId &&
@@ -1126,6 +1161,9 @@ export async function runAcpHarnessAttempt(params: {
           })
         : undefined,
       contained ? buildAgyContainedToolGuidance(toolNames.length > 0) : undefined,
+      // Other runtimes get this from the core tool-call style section; ACP agents bring
+      // native tools unless contained, so ask for the same pre-tool commentary.
+      contained && !toolNames.length ? undefined : ACP_TOOL_NARRATION,
       input.extraSystemPrompt,
     ]
       .filter(Boolean)
@@ -1142,6 +1180,13 @@ export async function runAcpHarnessAttempt(params: {
         developerInstructions,
       ctx: { ...turnContext, contextTokenBudget: promptBudget },
       bootstrapContextRunKind: input.bootstrapContextRunKind,
+      execContext: contained
+        ? {
+            execOverrides: input.execOverrides,
+            bashElevated: input.bashElevated,
+            toolNames: () => targetToolNames,
+          }
+        : undefined,
     });
     if (bootstrapAppended && built.systemPromptReplaced) {
       await runtime.close({
@@ -1171,7 +1216,6 @@ export async function runAcpHarnessAttempt(params: {
       (input.contextTokenBudget ?? input.model.contextWindow ?? DEFAULT_CONTEXT_TOKENS) -
       (bootstrapAppended && systemPromptAppend ? estimateTextTokens(systemPromptAppend) : 0);
     const separatorBytes = Buffer.byteLength(PART_SEPARATOR);
-    const previousEntry = entries[previousIndex];
     const measured =
       previousEntry?.type === "message" && previousEntry.message.role === "assistant"
         ? previousEntry.message.usage?.contextUsage
@@ -1472,7 +1516,29 @@ export async function runAcpHarnessAttempt(params: {
       }
     }
     assertActive();
+    const emit = (
+      update: AgentEvent,
+      assistantProjection?: { itemId: string; text: string; replace: boolean },
+    ) => {
+      const event = { runId: input.runId, sessionKey, sessionId: input.sessionId, ...update };
+      if (assistantProjection) {
+        emitAgentEventWithAssistantSourceIfCurrent(event, undefined, assistantProjection);
+      } else {
+        emitAgentEvent(event);
+      }
+      return input.onAgentEvent?.(update);
+    };
+    const { emitExecutionPhaseOnce } = createAgentHarnessAttemptLifecycle({
+      attempt: input,
+      backend: "acpx",
+      startedAtMs,
+      state: { lifecycleStarted: false, lifecycleTerminalEmitted: false },
+      emitEvent: async (event) => {
+        await emit(event);
+      },
+    });
     const promptText = promptParts.join(PART_SEPARATOR);
+    emitExecutionPhaseOnce("context_assembled", { phase: "context_assembled" });
     if (
       prepared.status.availableCommands?.some((command) => command.name === "compact") &&
       sameNativeContext &&
@@ -1574,19 +1640,8 @@ export async function runAcpHarnessAttempt(params: {
       delivery: input,
       isActive: () => !signal.aborted,
     });
-    const emit = (
-      update: AgentEvent,
-      assistantProjection?: { itemId: string; text: string; replace: boolean },
-    ) => {
-      const event = { runId: input.runId, sessionKey, sessionId: input.sessionId, ...update };
-      if (assistantProjection) {
-        emitAgentEventWithAssistantSourceIfCurrent(event, undefined, assistantProjection);
-      } else {
-        emitAgentEvent(event);
-      }
-      return input.onAgentEvent?.(update);
-    };
     let textBeforeTool = false;
+    let anonymousToolIndex = 0;
     const publishText = async (next: string) => {
       let replace = false;
       if (pendingNewAssistantStream) {
@@ -1627,6 +1682,9 @@ export async function runAcpHarnessAttempt(params: {
       publishedLength = next.length;
       hasPublishedAssistantText = true;
       textBeforeTool ||= Boolean((replace ? next : delta).trim());
+      if (next.trim()) {
+        emitExecutionPhaseOnce("assistant_output_started", { phase: "assistant_output_started" });
+      }
       await emit({
         stream: "assistant",
         data: {
@@ -1649,6 +1707,18 @@ export async function runAcpHarnessAttempt(params: {
         return follows;
       },
       emit: async (update) => {
+        if (update.stream === "tool" && update.data.phase === "start") {
+          const toolCallId =
+            typeof update.data.toolCallId === "string" ? update.data.toolCallId : undefined;
+          const itemId = typeof update.data.itemId === "string" ? update.data.itemId : toolCallId;
+          const tool = typeof update.data.name === "string" ? update.data.name : undefined;
+          emitExecutionPhaseOnce(`tool:id:${toolCallId ?? itemId ?? toolUpdates.size}`, {
+            phase: "tool_execution_started",
+            ...(tool ? { tool } : {}),
+            ...(toolCallId ? { toolCallId } : {}),
+            ...(itemId ? { itemId } : {}),
+          });
+        }
         await emit(update);
         assertActive();
       },
@@ -1733,6 +1803,18 @@ export async function runAcpHarnessAttempt(params: {
         }
         started = true;
         recorder?.markSentToProvider?.();
+        if (handoffRecord) {
+          emitContextHandoff({
+            runId: input.runId,
+            sessionKey,
+            provider: input.provider,
+            model: input.modelId,
+            record: handoffRecord,
+          });
+        }
+        if (!signal.aborted) {
+          emitExecutionPhaseOnce("turn_accepted", { phase: "turn_accepted" });
+        }
         input.onExecutionStarted?.();
       },
       onOutputEvent: async (
@@ -1782,6 +1864,10 @@ export async function runAcpHarnessAttempt(params: {
             }
             fallbackBoundary = false;
             segmentMessageId = event.messageId ?? segmentMessageId;
+            if (event.text.trim()) {
+              segmentFirstAt = segmentFirstAt < 0 ? toolStarts : segmentFirstAt;
+              segmentLastAt = toolStarts;
+            }
             segmentText += event.text;
             if (segmentMayBeSilent) {
               segmentMayBeSilent = mayBecomeAcpSilentText(segmentText);
@@ -1792,6 +1878,9 @@ export async function runAcpHarnessAttempt(params: {
           }
         } else {
           fallbackBoundary = true;
+          if (event.tag !== "tool_call_update") {
+            toolStarts += 1;
+          }
           if (text.trim() || segmentText.trim()) {
             toolBoundaryPending = true;
           }
@@ -1816,19 +1905,20 @@ export async function runAcpHarnessAttempt(params: {
               assertActive();
             }
           }
-          if (event.toolCallId) {
-            if (event.status === "completed" || event.status === "failed") {
-              runningTools.delete(event.toolCallId);
-            } else {
-              runningTools.add(event.toolCallId);
-            }
-          }
+          tools.observe(event);
           toolUpdates.set(event.toolCallId || Symbol("anonymous"), {
             toolName: event.title ?? event.kind ?? "tool",
             toolCallId: event.toolCallId,
             meta: event.text,
             isError: event.status === "failed",
           });
+          if (!event.toolCallId) {
+            anonymousToolIndex += 1;
+            emitExecutionPhaseOnce(`tool:anonymous:${anonymousToolIndex}`, {
+              phase: "tool_execution_started",
+              tool: event.title ?? event.kind ?? "tool",
+            });
+          }
           await toolCalls.observe(event);
           await input.onToolResult?.({ text: event.text });
         }
@@ -1892,14 +1982,17 @@ export async function runAcpHarnessAttempt(params: {
     assertActive();
     finishSegment();
     let backendError = takeBackendError(true);
+    let retried = false;
     if (
       backendError?.retry &&
       !approvalFailure &&
       outcome.terminalStatus !== "cancelled" &&
       !promptStop.signal.aborted
     ) {
+      tools.retireCommands();
       await sleepWithAbort(AGY_RETRY_BACKOFF_MS, signal);
       assertActive();
+      retried = true;
       requestTextStart = text.length;
       requestToolStart = toolUpdates.size;
       turn.text = AGY_RETRY_PROMPT;
@@ -1915,6 +2008,16 @@ export async function runAcpHarnessAttempt(params: {
     if (backendError) {
       backendFailed = true;
       throw approvalFailure ?? backendError.error;
+    }
+    if (
+      !cancelled &&
+      !retried &&
+      toolStarts > 0 &&
+      lastSilentAt === toolStarts &&
+      lastVisibleAt < toolStarts
+    ) {
+      text = "";
+      preToolFallbackText = "";
     }
     if (!text && preToolFallbackText) {
       text = preToolFallbackText;
@@ -1994,6 +2097,20 @@ export async function runAcpHarnessAttempt(params: {
     const outputTokens = usage?.outputTokens ?? 0;
     const cacheReadTokens = usage?.cachedReadTokens ?? 0;
     const cacheWriteTokens = usage?.cachedWriteTokens ?? 0;
+    // The transcript requires numeric counters, but a missing read is not a
+    // measured miss. Keep the unmeasured part of a retry out of the hit rate.
+    const unmeasured = (request: typeof firstUsage) =>
+      request && request.cachedReadTokens === undefined
+        ? (request.inputTokens ?? 0) + (request.cachedWriteTokens ?? 0)
+        : 0;
+    const cacheGap = unmeasured(firstUsage) + unmeasured(retryUsage);
+    const cacheCoverage =
+      usage?.cachedReadTokens === undefined || cacheGap > 0
+        ? {
+            cacheTelemetry: { state: "unavailable" as const },
+            ...(usage?.cachedReadTokens !== undefined ? { cacheUnmeasuredInput: cacheGap } : {}),
+          }
+        : {};
     const totalTokens =
       usage?.totalTokens ?? inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
     const contextUsage =
@@ -2017,6 +2134,7 @@ export async function runAcpHarnessAttempt(params: {
                 ? { cacheWrite: usage.cachedWriteTokens }
                 : {}),
               total: totalTokens,
+              ...cacheCoverage,
               ...(usage.thoughtTokens !== undefined
                 ? { reasoningTokens: usage.thoughtTokens }
                 : {}),
@@ -2041,6 +2159,7 @@ export async function runAcpHarnessAttempt(params: {
         output: outputTokens,
         cacheRead: cacheReadTokens,
         cacheWrite: cacheWriteTokens,
+        ...cacheCoverage,
         totalTokens,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
         ...(contextUsage ? { contextUsage } : {}),
@@ -2086,6 +2205,7 @@ export async function runAcpHarnessAttempt(params: {
       await SessionManager.openModelContextAsync(transcript, {
         cwd: input.workspaceDir,
         through: terminalAnchor,
+        forkRead: "history",
       })
     ).buildSessionContext().messages;
   } catch (error) {

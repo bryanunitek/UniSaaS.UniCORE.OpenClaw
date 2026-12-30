@@ -5,6 +5,7 @@ import type { ProviderPluginCatalog } from "../plugins/provider-catalog.types.js
 import { createEmptyPluginSetupRegistry } from "../plugins/setup-registry.test-support.js";
 import { connectUserModelAccount } from "../state/user-model-accounts.js";
 import { ensureProfileForEmail } from "../state/user-profiles.js";
+import { restoreMocksAndTimers } from "../test-utils/mock-cleanup.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import {
   resolveAgentCredentialMapFromStore,
@@ -87,6 +88,29 @@ function catalogRegistry(run: ProviderPluginCatalog["run"]) {
   });
   return registry;
 }
+
+it("keeps setup rejection on the selected account even with a prepared API key", () => {
+  const chat = model("anthropic", "chat");
+  const preparedAuthStore = authStore(
+    {
+      failed: {
+        ...apiKey("anthropic"),
+        setup: { modelRef: "anthropic/chat", configJson: "{}", replacement: false },
+      },
+      other: apiKey("anthropic", "working"),
+    },
+    { usageStats: { failed: { signInRejected: true } } },
+  );
+  const view = (pinnedProfileId: string) =>
+    decisions({
+      preparedAuthStore,
+      preparedRuntimeAuthModes: { anthropic: "api_key" },
+      snapshot: catalogSnapshot([chat]),
+      pinnedProfileId,
+    }).evaluateEntry(chat);
+  expect(view("failed")).toMatchObject({ availability: false, unavailableReason: "auth-failed" });
+  expectAvailable(view("other"), "other");
+});
 
 it("shares the audio key only with the model using its endpoint", () => {
   const profile = "openai:shared";
@@ -372,10 +396,7 @@ describe("captured model decisions", () => {
     ).rejects.toThrow("changed");
     expect(prepared.snapshot.providerOutcomes).toEqual([]);
   });
-  afterEach(() => {
-    vi.restoreAllMocks();
-    vi.useRealTimers();
-  });
+  afterEach(restoreMocksAndTimers);
 
   it("offers an authenticated non-CLI harness alongside the configured host runtime", async () => {
     const copilotEntry = model("github-copilot", "fixture-model");

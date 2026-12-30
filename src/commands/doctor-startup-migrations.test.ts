@@ -9,13 +9,19 @@ import { readTranscriptEventRows } from "../config/sessions/session-accessor.sql
 import { appendTranscriptEventsInTransaction } from "../config/sessions/session-accessor.sqlite-transcript-store.js";
 import { waitForSessionTranscriptIndexReconcile } from "../config/sessions/session-transcript-reconcile.js";
 import { makeCronJob } from "../cron/delivery.test-helpers.js";
-import { saveCronJobsStore } from "../cron/store.js";
+import { loadCronJobsStore, saveCronJobsStore } from "../cron/store.js";
 import { openNodeSqliteDatabase } from "../infra/node-sqlite.js";
+import { listExistingAgentDatabaseTargets } from "../infra/session-sqlite-migration-readers.js";
+import { buildUpdateRehearsalPathEnv } from "../infra/update-rehearsal-paths.js";
 import {
   openOpenClawAgentDatabase,
   runOpenClawAgentWriteTransaction,
 } from "../state/openclaw-agent-db.js";
+import * as stateEngine from "../state/openclaw-state-db-engine-input.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
+import * as retirement from "./doctor-retired-memory.js";
+import * as workerPrompts from "./doctor-session-legacy-worker-prompts.js";
+import { noteSessionTranscriptHealth } from "./doctor-session-transcripts.js";
 import { planDoctorStartupMigrations } from "./doctor-startup-migrations.js";
 
 afterEach(() => vi.restoreAllMocks());
@@ -71,7 +77,115 @@ it.each(["legacy-source", "archived-session"] as const)(
   },
 );
 
-it("removes only verified worker updates and reports backups even on a write conflict", async () => {
+it.each(["healthy", "planning", "backup", "apply"] as const)(
+  "retires only the managed sweep with %s workspace retirement",
+  async (failure) => {
+    await withOpenClawTestState({ label: "retired-sweep" }, async (state) => {
+      const store = state.statePath("cron", "jobs.json");
+      const name = "Memory Dreaming Promotion";
+      const authored = makeCronJob({ id: "authored", name, enabled: false });
+      await saveCronJobsStore(store, {
+        version: 1,
+        jobs: [
+          makeCronJob({
+            id: "managed",
+            name,
+            declarationKey: "memory-core:memory-dreaming-promotion",
+            payload: {
+              kind: "agentTurn",
+              message: "__openclaw_memory_core_short_term_promotion_dream__",
+            },
+          }),
+          authored,
+        ],
+      });
+      const plan = () =>
+        planDoctorStartupMigrations({ cfg: { plugins: { enabled: false } }, env: state.env });
+      const error = new Error("workspace unavailable");
+      const planner = vi.spyOn(retirement, "planRetiredMemoryStartup");
+      if (failure === "planning") {
+        planner.mockRejectedValueOnce(error);
+      }
+      const apply = vi.fn(async () => ({ changes: [], warnings: [] }));
+      if (failure === "backup") {
+        planner.mockResolvedValueOnce({
+          id: "retired-memory-state",
+          pending: "work",
+          databasePaths: [state.statePath("agents", "main", "agent", "openclaw-agent.sqlite")],
+          prepareBackup: async () => {
+            throw error;
+          },
+          apply,
+        });
+      }
+      if (failure === "apply") {
+        planner.mockResolvedValueOnce({
+          id: "retired-memory-state",
+          pending: "work",
+          databasePaths: [],
+          apply: async () => {
+            throw error;
+          },
+        });
+      }
+      const run = async () => {
+        for (const migration of await plan()) {
+          if (migration.pending === "work") {
+            await migration.apply();
+          }
+        }
+      };
+      if (failure === "healthy") {
+        await run();
+      } else {
+        await expect(run()).rejects.toBe(error);
+      }
+      expect(apply).not.toHaveBeenCalled();
+      expect((await loadCronJobsStore(store)).jobs).toEqual([
+        expect.objectContaining({
+          id: authored.id,
+          name,
+          payload: authored.payload,
+          enabled: false,
+        }),
+      ]);
+      expect((await plan()).every((owner) => owner.pending === "none")).toBe(true);
+    });
+  },
+);
+
+it("refuses retirement when the selected PostgreSQL store lacks its recovery anchor", async () => {
+  await withOpenClawTestState({ label: "retirement-anchor" }, async (state) => {
+    const workspace = state.workspaceDir;
+    const source = path.join(workspace, "memory/.dreams/events.jsonl");
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    const raw =
+      JSON.stringify({
+        type: "memory.dream.completed",
+        timestamp: "2026-01-01T00:00:00Z",
+        phase: "light",
+        outcome: "completed",
+        lineCount: 0,
+        storageMode: "separate",
+      }) + "\n";
+    fs.writeFileSync(source, raw);
+    const plan = await retirement.planRetiredMemoryStartup(
+      { agents: { defaults: { workspace } } },
+      state.env,
+    );
+    expect(plan?.pending).toBe("work");
+    const db = state.statePath("state", "openclaw.sqlite");
+    expect(fs.existsSync(db)).toBe(false);
+    vi.spyOn(stateEngine, "stateEngineInput").mockReturnValue({
+      connection: "postgresql://localhost/test",
+      schemaPrefix: "test",
+    });
+    await expect(plan!.prepareBackup!()).rejects.toThrow(/anchor/iu);
+    expect(fs.readFileSync(source, "utf8")).toBe(raw);
+  });
+});
+
+it("keeps worker instruction repair off startup and update paths and leaves it to Doctor", async () => {
   await withOpenClawTestState({ label: "legacy-worker", layout: "state-only" }, async (state) => {
     const cfg = { agents: { entries: { main: {} } }, plugins: { enabled: false } };
     setRuntimeConfigSnapshot(cfg);
@@ -81,10 +195,12 @@ it("removes only verified worker updates and reports backups even on a write con
       sessionKey: "agent:main:legacy-worker",
       env: state.env,
     };
-    const database = openOpenClawAgentDatabase(scope);
-    const plan = () => planDoctorStartupMigrations({ cfg, env: state.env });
-    const inspections = vi.spyOn(archive, "runSqliteTranscriptArchiveWorkerOperation");
-    await plan();
+    let database = openOpenClawAgentDatabase(scope);
+    const plan = () =>
+      workerPrompts.planLegacyWorkerPrompts({
+        env: state.env,
+        targets: listExistingAgentDatabaseTargets(cfg, state.env),
+      });
     const prefix = "## Rules\nInitial rule.";
     const renderedPrefix = "## Rules\nOld rule.";
     const suffix = `\n\nSystem prompt update. The sections below replace their earlier versions; everything else in the system prompt is unchanged.\n\n${renderedPrefix}`;
@@ -167,23 +283,40 @@ it("removes only verified worker updates and reports backups even on a write con
     await waitForSessionTranscriptIndexReconcile(other);
     const original = readTranscriptEventRows(database, scope.sessionId);
     const unchanged = readTranscriptEventRows(database, other.sessionId);
-    const stale = (await plan()).find((owner) => owner.id === "session-legacy-worker-prompts");
-    const repeated = await plan();
-    const inspectionsBeforeRepair = inspections.mock.calls.length;
-    for (const migration of repeated) {
-      if (migration.pending === "work") {
-        await migration.apply();
-      }
+    const inspections = vi.spyOn(archive, "runSqliteTranscriptArchiveWorkerOperation");
+    const startup = await planDoctorStartupMigrations({ cfg, env: state.env });
+    expect(startup.map((owner) => owner.id)).not.toContain("session-legacy-worker-prompts");
+    expect(inspections).not.toHaveBeenCalled();
+    const planner = vi.spyOn(workerPrompts, "planLegacyWorkerPrompts");
+    const stateDir = state.env.OPENCLAW_STATE_DIR!;
+    for (const env of [
+      { ...state.env, OPENCLAW_UPDATE_IN_PROGRESS: "1" },
+      {
+        ...state.env,
+        ...buildUpdateRehearsalPathEnv(stateDir),
+        OPENCLAW_UPDATE_IN_PROGRESS: "0",
+        OPENCLAW_SERVICE_REPAIR_POLICY: "external",
+        OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_SERVICE_REPAIR: "0",
+        OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_ACTIVATION: "0",
+      },
+    ]) {
+      await noteSessionTranscriptHealth({ cfg, env, shouldRepair: true });
     }
+    expect(planner).not.toHaveBeenCalled();
+    // Doctor maintenance closes cached agent handles when it finishes.
+    database = openOpenClawAgentDatabase(scope);
+    expect(readTranscriptEventRows(database, scope.sessionId)).toEqual(original);
+    const stale = await plan();
+    const current = await plan();
+    expect(current.pending).toBe("work");
+    await current.apply();
     const repaired = readTranscriptEventRows(database, scope.sessionId).map((row) =>
       JSON.parse(row.eventJson),
     );
     expect(repaired[2].message).toEqual({ ...message, __openclaw: metadata });
-    expect(inspectionsBeforeRepair).toBe(1);
     expect(repaired.at(-1).data).toEqual({ ...checkpoint, restart: false });
     expect(readTranscriptEventRows(database, other.sessionId)).toEqual(unchanged);
-    const next = (await plan()).find((owner) => owner.id === "session-legacy-worker-prompts");
-    expect(next?.pending).toBe("none");
+    expect((await plan()).pending).toBe("none");
     const directory = path.dirname(database.path);
     const backups = fs
       .readdirSync(directory)
@@ -193,7 +326,7 @@ it("removes only verified worker updates and reports backups even on a write con
       readOnly: true,
     });
     expect(readTranscriptEventRows({ db }, scope.sessionId)).toEqual(original);
-    await expect(stale!.apply()).rejects.toThrow(
+    await expect(stale.apply()).rejects.toThrow(
       /Transcript changed[\s\S]*Saved pre-repair SQLite backup: .*database\.sqlite/,
     );
   });

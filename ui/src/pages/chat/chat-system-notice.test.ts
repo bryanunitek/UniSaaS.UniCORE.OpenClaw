@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { ChatPendingInputsPage } from "../../../../packages/gateway-protocol/src/schema/logs-chat.js";
+import { operatorRefusalGuidance } from "../../../../src/gateway/operator-refusal.ts";
 import { t } from "../../i18n/index.ts";
 import { coalesceAgentRunFrames } from "./chat-agent-run-grouping.ts";
 import {
@@ -96,6 +97,27 @@ it.each([undefined, "future-cause", "toString"])(
 afterEach(() => resetChatThreadState());
 
 describe("system notices through pending-to-history promotion", () => {
+  it.each([
+    "Browser sign-in returned tab",
+    "Browser sign-in completed. The user handed back tab",
+    "Browser sign-in cancelled for",
+  ])("keeps %s as a silent handoff in pending and saved chats", (prefix) => {
+    const content = prefix + ' {"target":"host","profile":"work","targetId":"private-tab"}.';
+    const message = {
+      ...baseMessage,
+      content,
+      provenance: { kind: "internal_system", sourceTool: "plugin" },
+    };
+    const inputs = pending(message);
+    const boundary = [{ kind: "notice", text: "", handoffBoundary: true }];
+    expect(render([], inputs)).toMatchObject(boundary);
+    expect(render([message], inputs)).toMatchObject(boundary);
+    expect(render([{ ...baseMessage, content }], [])).toMatchObject([
+      { kind: "group", role: "user" },
+    ]);
+    expect(message.content).toBe(content);
+  });
+
   it.each(["restart-sentinel", undefined, " restart-sentinel "])(
     "preserves %s presentation, search and turn boundaries",
     (sourceTool) => {
@@ -290,6 +312,13 @@ it("keeps ordinary automation output and presents marked alerts without a chat r
       ),
     },
   ]);
+  const stopped = operatorRefusalGuidance("automation-gateway-secret-changed");
+  expect(
+    render(
+      [{ ...alert, content: `Automation "Daily digest" failed\nCause: refused\n${stopped}` }],
+      [],
+    ),
+  ).toMatchObject([{ description: stopped }]);
   const incomplete = {
     ...alert,
     content: 'Automation "Daily digest" couldn’t complete these checks: replies_internal.',
